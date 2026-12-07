@@ -1,0 +1,104 @@
+//! Host facts for `GET /v1/hosts/self` and the Home machine cards.
+
+use serde::Serialize;
+use std::net::{IpAddr, UdpSocket};
+
+#[derive(Clone, Serialize, Debug, Default)]
+pub struct AgentCli {
+    pub name: String,
+    pub installed: bool,
+    pub version: Option<String>,
+}
+
+#[derive(Clone, Serialize, Debug, Default)]
+pub struct HostInfo {
+    pub name: String,
+    pub os: String,
+    pub cpu_brand: String,
+    pub cpu_percent: f32,
+    pub mem_used_gb: f32,
+    pub mem_total_gb: f32,
+    pub lan_ip: Option<String>,
+    pub connd_version: String,
+    pub agents: Vec<AgentCli>,
+    pub protocol: u32,
+    /// Features this daemon serves; the phone turns screens on per host (F14).
+    pub capabilities: Vec<String>,
+}
+
+pub const PROTOCOL: u32 = 1;
+
+/// Bump an entry's version when its API changes shape; add new ones as they ship.
+pub const CAPABILITIES: &[&str] = &[
+    "sessions@1", "approvals@1", "questions@1", "trust_prompt@1", "forwards@1", "git@1", "worktrees@1",
+    "files@1", "files.watch@1", "files.search@1", "lsp@1", "wake@1", "keep_awake@1", "usage@1", "activity@1", "cli_agents@1", "preview.relay@1", "push@1", "ssh@1", "accounts@1",
+];
+
+impl HostInfo {
+    pub fn detect() -> HostInfo {
+        let sys = sysinfo::System::new().ok().map(|mut s| {
+            s.refresh_memory();
+            s.refresh_cpu_all();
+            s
+        });
+        HostInfo {
+            name: sysinfo::System::host_name().unwrap_or_else(|_| "host".into()),
+            os: format!(
+                "{} {}",
+                sysinfo::System::name().unwrap_or_default(),
+                sysinfo::System::os_version().unwrap_or_default()
+            )
+            .trim()
+            .to_string(),
+            cpu_brand: sys.as_ref().and_then(|s| s.cpus().first().map(|c| c.brand().trim().to_string())).unwrap_or_default(),
+            cpu_percent: 0.0,
+            mem_used_gb: sys.as_ref().map(|s| s.used_memory() as f32 / 1e9).unwrap_or(0.0),
+            mem_total_gb: sys.as_ref().map(|s| s.total_memory() as f32 / 1e9).unwrap_or(0.0),
+            lan_ip: lan_ip().map(|ip| ip.to_string()),
+            connd_version: env!("CARGO_PKG_VERSION").into(),
+            agents: ["claude", "codex", "opencode"].iter().map(|n| AgentCli { name: n.to_string(), ..Default::default() }).collect(),
+            protocol: PROTOCOL,
+            capabilities: CAPABILITIES.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+}
+
+/// The address other LAN devices would reach us on. No packet is sent.
+pub fn lan_ip() -> Option<IpAddr> {
+    let s = UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("10.255.255.255:1").ok()?;
+    s.local_addr().ok().map(|a| a.ip()).filter(|ip| !ip.is_loopback())
+}
+
+/// Background refresh of CPU/memory and agent CLI versions.
+pub fn spawn_monitor(state: crate::state::AppState) {
+    tokio::spawn(async move {
+        let mut agents = Vec::new();
+        for name in ["claude", "codex", "opencode"] {
+            let (prog, args) = crate::platform::command_for(name, vec!["--version".into()]);
+            let out = tokio::process::Command::new(prog).args(args).output().await;
+            let (installed, version) = match out {
+                Ok(o) if o.status.success() => {
+                    let v = String::from_utf8_lossy(&o.stdout).lines().next().unwrap_or("").trim().to_string();
+                    (true, Some(v))
+                }
+                Ok(_) => (true, None),
+                Err(_) => (false, None),
+            };
+            agents.push(AgentCli { name: name.into(), installed, version });
+        }
+        state.host.lock().unwrap().agents = agents;
+
+        let Ok(mut sys) = sysinfo::System::new() else { return };
+        loop {
+            sys.refresh_cpu_usage();
+            sys.refresh_memory();
+            tokio::time::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL.max(std::time::Duration::from_secs(2))).await;
+            sys.refresh_cpu_usage();
+            let mut h = state.host.lock().unwrap();
+            h.cpu_percent = sys.global_cpu_usage();
+            h.mem_used_gb = sys.used_memory() as f32 / 1e9;
+            h.lan_ip = lan_ip().map(|ip| ip.to_string());
+        }
+    });
+}

@@ -1,0 +1,119 @@
+# connd (host daemon) for Linux, macOS and Windows.
+# Every push/PR: test and build. A tag v* also publishes a GitHub release (archives, install
+# scripts, SHA256SUMS).
+name: connd
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Baked into connd so "Install connd there" (SSH) knows where releases live.
+  CONN_REPO: ${{ github.repository }}
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux: static musl binaries, cross-built with zig, so they run on any distro.
+          - { name: linux-x86_64, os: ubuntu-24.04, target: x86_64-unknown-linux-musl, zig: true, test: true }
+          - { name: linux-aarch64, os: ubuntu-24.04, target: aarch64-unknown-linux-musl, zig: true }
+          - { name: macos-aarch64, os: macos-15, target: aarch64-apple-darwin, test: true }
+          - { name: macos-x86_64, os: macos-15, target: x86_64-apple-darwin }
+          - { name: windows-x86_64, os: windows-2025, target: x86_64-pc-windows-msvc, test: true, exe: .exe }
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - if: matrix.zig
+        uses: mlugg/setup-zig@v2
+      - if: matrix.zig
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+
+      - name: Test
+        if: matrix.test
+        shell: bash
+        run: |
+          cargo test --locked
+
+      - name: Build
+        shell: bash
+        run: |
+          build="build"
+          if [ "${{ matrix.zig }}" = "true" ]; then build="zigbuild"; fi
+          cargo $build --release --locked --target ${{ matrix.target }}
+
+      - name: Package
+        shell: bash
+        run: |
+          dir="conn-${{ matrix.name }}"
+          mkdir -p "dist/$dir"
+          cp "target/${{ matrix.target }}/release/connd${{ matrix.exe }}" "dist/$dir/"
+          cp PROTOCOL.md "dist/$dir/"
+          cd dist
+          if [ -n "${{ matrix.exe }}" ]; then
+            7z a -tzip "$dir.zip" "$dir" > /dev/null
+          else
+            tar -czf "$dir.tar.gz" "$dir"
+          fi
+          rm -rf "$dir"
+          ls -la
+
+      - name: Smoke test
+        if: matrix.test
+        shell: bash
+        run: |
+          "target/${{ matrix.target }}/release/connd${{ matrix.exe }}" --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: conn-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Install scripts and checksums
+        run: |
+          # Stamp the repo into the installers so `curl … | sh` needs no arguments.
+          sed "s#__CONN_REPO__#${{ github.repository }}#" scripts/install.sh > dist/install.sh
+          sed "s#__CONN_REPO__#${{ github.repository }}#" scripts/install.ps1 > dist/install.ps1
+          cd dist
+          sha256sum conn-* > SHA256SUMS
+          cat SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+
