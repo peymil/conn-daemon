@@ -101,8 +101,7 @@ route in the gateway API works through the tunnel unchanged.
 
 ## Pairing
 
-`connd pair` prints a QR code with `{"v":2,"id":host_id,"hk":host_static_pub,"name":…,"code":"12345678",
-"lan":["ws://ip:7420", "ws://100.x.y.z:7420", …]}`, one entry per address the computer has. The phone opens a tunnel with a new device key, gets
+`connd pair` prints a compact QR code (`C2` + RFC 9285 Base45 over `hk[32] ‖ code_u32_be[4] ‖ flags[1] ‖ port_u16_be[0|2] ‖ ipv4[4*n4] ‖ ipv6[16*n6]`) in QR Alphanumeric mode at EC level L, omitting fields the phone derives (`id = host_id(hk)`) or learns during pairing (`name`). Legacy JSON payloads (`{"v":2,"id":host_id,"hk":host_static_pub,"name":…,"code":"12345678","lan":[…]}`) remain accepted by the app. The phone opens a tunnel with a new device key, gets
 `paired:false`, and sends `POST /v1/pair {"code","device_name"}` inside it. The code never leaves the
 tunnel. Manual pairing fetches the host key and the same `lan` list from `GET /v1/hello` and shows
 `host_id` so the user can compare it with the one `connd` printed.
