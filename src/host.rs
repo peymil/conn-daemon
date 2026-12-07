@@ -70,6 +70,83 @@ pub fn lan_ip() -> Option<IpAddr> {
     s.local_addr().ok().map(|a| a.ip()).filter(|ip| !ip.is_loopback())
 }
 
+/// Every address this machine has on a network interface that another device could reach: IPv4 and
+/// IPv6, without loopback or link-local. Tailscale addresses are included too (see `tailnet_ips`).
+pub fn interface_ips() -> Vec<IpAddr> {
+    let mut out: Vec<IpAddr> = Vec::new();
+    let Ok(addrs) = nix::ifaddrs::getifaddrs() else { return out };
+    for a in addrs {
+        let Some(storage) = a.address else { continue };
+        let ip = if let Some(sin) = storage.as_sockaddr_in() {
+            IpAddr::V4(sin.ip())
+        } else if let Some(sin6) = storage.as_sockaddr_in6() {
+            IpAddr::V6(sin6.ip())
+        } else {
+            continue;
+        };
+        let usable = match ip {
+            IpAddr::V4(v4) => !v4.is_loopback() && !v4.is_link_local() && !v4.is_unspecified(),
+            IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unspecified() && (v6.segments()[0] & 0xffc0) != 0xfe80,
+        };
+        if usable && !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    out
+}
+
+/// This machine's Tailscale addresses (IPv4 in 100.64.0.0/10, IPv6 in fd7a:115c:a1e0::/48), from the
+/// `tailscale` CLI. Empty when Tailscale isn't installed or isn't running. Blocking: call it off the async runtime.
+pub fn tailnet_ips() -> Vec<IpAddr> {
+    let mut out = Vec::new();
+    for flag in ["-4", "-6"] {
+        let Ok(o) = std::process::Command::new("tailscale").args(["ip", flag]).output() else { continue };
+        if !o.status.success() {
+            continue;
+        }
+        for line in String::from_utf8_lossy(&o.stdout).lines() {
+            let Ok(ip) = line.trim().parse::<IpAddr>() else { continue };
+            if is_tailnet(ip) && !out.contains(&ip) {
+                out.push(ip);
+            }
+        }
+    }
+    out
+}
+
+/// True for Tailscale's IPv4 range (100.64.0.0/10) and its IPv6 prefix (fd7a:115c:a1e0::/48).
+pub fn is_tailnet(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]),
+        IpAddr::V6(v6) => v6.segments()[0..3] == [0xfd7a, 0x115c, 0xa1e0],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_tailnet;
+    use std::net::IpAddr;
+
+    #[test]
+    fn interface_ips_are_usable() {
+        let ips = super::interface_ips();
+        assert!(!ips.is_empty(), "expected at least one interface address");
+        assert!(ips.iter().all(|ip| !ip.is_loopback()));
+    }
+
+    #[test]
+    fn tailnet_ranges() {
+        let yes = ["100.64.0.1", "100.123.85.79", "100.127.255.254", "fd7a:115c:a1e0::cb39:554f"];
+        let no = ["100.63.0.1", "100.128.0.1", "192.168.1.10", "10.0.0.5", "fd00::1", "2001:db8::1"];
+        for s in yes {
+            assert!(is_tailnet(s.parse::<IpAddr>().unwrap()), "{s} should be tailnet");
+        }
+        for s in no {
+            assert!(!is_tailnet(s.parse::<IpAddr>().unwrap()), "{s} should not be tailnet");
+        }
+    }
+}
+
 /// Background refresh of CPU/memory and agent CLI versions.
 pub fn spawn_monitor(state: crate::state::AppState) {
     tokio::spawn(async move {

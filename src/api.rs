@@ -86,7 +86,32 @@ async fn hello(State(state): State<AppState>) -> Json<Value> {
         (c.host_pub(), c.relay.clone())
     };
     let name = state.host.lock().unwrap().name.clone();
-    Json(json!({ "v": 2, "id": crate::ht1::host_id(&pubkey), "hk": crate::ht1::hex(&pubkey), "name": name, "relay": relay }))
+    // Manual entry starts here, so it must offer the same address list as the QR code.
+    let ip = state.host.lock().unwrap().lan_ip.clone().unwrap_or_else(|| "127.0.0.1".into());
+    let lan = lan_addrs(state.port, &ip);
+    Json(json!({ "v": 2, "id": crate::ht1::host_id(&pubkey), "hk": crate::ht1::hex(&pubkey), "name": name, "relay": relay, "lan": lan }))
+}
+
+/// Every `ws://` address this computer can be reached on: LAN interfaces first, then Tailscale.
+/// Falls back to the primary LAN address when no interface is found.
+pub fn lan_addrs(port: u16, primary: &str) -> Vec<String> {
+    let mut addrs = crate::host::interface_ips();
+    for t in crate::host::tailnet_ips() {
+        if !addrs.contains(&t) {
+            addrs.push(t);
+        }
+    }
+    let mut lan: Vec<String> = addrs
+        .iter()
+        .map(|ip| match ip {
+            std::net::IpAddr::V4(v4) => format!("ws://{v4}:{port}"),
+            std::net::IpAddr::V6(v6) => format!("ws://[{v6}]:{port}"),
+        })
+        .collect();
+    if lan.is_empty() {
+        lan.push(format!("ws://{primary}:{port}"));
+    }
+    lan
 }
 
 async fn tunnel_ws(State(state): State<AppState>, ConnectInfo(addr): ConnectInfo<SocketAddr>, ws: WebSocketUpgrade) -> Response {
@@ -174,13 +199,14 @@ pub fn pairing_payload(state: &AppState, code: &str) -> Value {
         let c = state.config.lock().unwrap();
         (c.host_pub(), c.relay.clone())
     };
+    let lan = lan_addrs(state.port, &ip);
     let mut v = json!({
         "v": 2,
         "id": crate::ht1::host_id(&pubkey),
         "hk": crate::ht1::hex(&pubkey),
         "name": host.name,
         "code": code,
-        "lan": [format!("ws://{ip}:{}", state.port)],
+        "lan": lan,
     });
     if !relay.is_empty() {
         v["relay"] = json!(crate::relay_client::ws_base(&relay));

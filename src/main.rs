@@ -219,7 +219,8 @@ fn print_pairing(payload: &serde_json::Value) {
         println!("\n{img}");
     }
     println!("  Scan with Conn, or enter:");
-    let lan = payload["lan"][0].as_str().unwrap_or("").trim_start_matches("ws://");
+    let lan: Vec<&str> = payload["lan"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).map(|s| s.trim_start_matches("ws://")).collect()).unwrap_or_default();
+    let lan = lan.join(", ");
     match payload["relay"].as_str() {
         Some(_) => println!("    host  {lan}   (or host id {} over the relay)", payload["id"].as_str().unwrap_or("")),
         None => println!("    host  {lan}"),
