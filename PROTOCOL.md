@@ -41,21 +41,29 @@ After the handshake every WebSocket binary frame is `seal(k_dir, nonce(counter),
 client→host and at 1 for host→client (0 was msg2), increment per frame, and must arrive in order.
 A frame that fails to open closes the tunnel.
 
-Plaintext is UTF-8 JSON:
+Plaintext is a **MessagePack** map (protocol 2; [msgpack spec](https://github.com/msgpack/msgpack/blob/master/spec.md)).
+Text is a msgpack `str`, binary is a msgpack `bin`, so no base64 is needed. Field names are the same
+as in protocol 1, shown here as JSON for readability:
 
 ```
 client → host
   {"t":"req","id":7,"m":"GET","p":"/v1/state","b":"<json text>"?}
   {"t":"open","id":8,"p":"/v1/events"}                 // a WebSocket route inside the tunnel
-  {"t":"data","id":8,"d":"<text>"} | {"t":"data","id":8,"x":"<base64>"}
+  {"t":"data","id":8,"d":"<text>"} | {"t":"data","id":8,"x":<bin>}
   {"t":"close","id":8}
   {"t":"ping"}
 host → client
   {"t":"res","id":7,"s":200,"b":"<json text>"}
-  {"t":"data","id":8,"d":"…"} | {"t":"data","id":8,"x":"…"}
+  {"t":"data","id":8,"d":"…"} | {"t":"data","id":8,"x":<bin>}
   {"t":"close","id":8,"code":1000?}
   {"t":"pong"}
 ```
+
+`b` in `req`/`res` is a string holding a JSON document (the route's body), not a nested msgpack value.
+The handshake's msg2 welcome is still JSON; it is replaced when the handshake moves to Noise.
+
+Protocol 1 peers can't read these frames. A protocol 2 phone and a protocol 1 host fail at the first
+frame, so the phone must be updated together with `connd`.
 
 `connd` serves `req`/`open` by calling its own HTTP/WS routes on loopback as that device, so every
 route in the gateway API works through the tunnel unchanged.

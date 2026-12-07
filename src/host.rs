@@ -26,7 +26,7 @@ pub struct HostInfo {
     pub capabilities: Vec<String>,
 }
 
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 
 /// Bump an entry's version when its API changes shape; add new ones as they ship.
 pub const CAPABILITIES: &[&str] = &[

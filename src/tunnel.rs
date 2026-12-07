@@ -6,9 +6,9 @@
 use crate::config::{now_ms, Device};
 use crate::ht1;
 use crate::state::AppState;
-use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_bytes::ByteBuf;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -16,8 +16,7 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as TMsg;
 
-const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
-
+/// Tunnel frames are MessagePack (PROTOCOL.md "Frames"). Text is a msgpack str, binary is a msgpack bin.
 #[derive(Deserialize)]
 struct Frame {
     t: String,
@@ -32,7 +31,21 @@ struct Frame {
     #[serde(default)]
     d: Option<String>,
     #[serde(default)]
-    x: Option<String>,
+    x: Option<ByteBuf>,
+}
+
+/// A binary stream chunk, sent as `{t:"data", id, x:<bin>}`.
+#[derive(Serialize)]
+struct BinChunk<'a> {
+    t: &'static str,
+    id: u64,
+    #[serde(with = "serde_bytes")]
+    x: &'a [u8],
+}
+
+/// Encode a control frame as MessagePack.
+fn pack(v: &Value) -> Vec<u8> {
+    rmp_serde::to_vec_named(v).expect("msgpack encode of json value")
 }
 
 type Streams = Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<TMsg>>>>;
@@ -88,12 +101,12 @@ pub async fn run(state: AppState, mut rx: mpsc::Receiver<Vec<u8>>, tx: mpsc::Sen
     let ht1::Accepted { tx: mut sealer, rx: mut opener, .. } = acc;
 
     // Single writer owns the sealing half; everything else sends plaintext JSON to it.
-    let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
+    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(256);
     let writer = {
         let tx = tx.clone();
         tokio::spawn(async move {
             while let Some(pt) = out_rx.recv().await {
-                if tx.send(sealer.seal(pt.as_bytes())).await.is_err() {
+                if tx.send(sealer.seal(&pt)).await.is_err() {
                     break;
                 }
             }
@@ -111,7 +124,7 @@ pub async fn run(state: AppState, mut rx: mpsc::Receiver<Vec<u8>>, tx: mpsc::Sen
                     Ok(pt) => pt,
                     Err(_) => { tracing::warn!("tunnel frame failed to open ({via}); closing"); break; }
                 };
-                let Ok(f) = serde_json::from_slice::<Frame>(&pt) else { continue };
+                let Ok(f) = rmp_serde::from_slice::<Frame>(&pt) else { continue };
                 handle(&state, &client_key, f, &out_tx, &streams).await;
             }
             r = revoked.recv() => {
@@ -138,22 +151,22 @@ fn current_device(state: &AppState, key: &[u8; 32]) -> Option<Device> {
     state.config.lock().unwrap().device_for_pubkey(key).cloned()
 }
 
-async fn handle(state: &AppState, key: &[u8; 32], f: Frame, out: &mpsc::Sender<String>, streams: &Streams) {
+async fn handle(state: &AppState, key: &[u8; 32], f: Frame, out: &mpsc::Sender<Vec<u8>>, streams: &Streams) {
     match f.t.as_str() {
         "ping" => {
-            let _ = out.send(json!({ "t": "pong" }).to_string()).await;
+            let _ = out.send(pack(&json!({ "t": "pong" }))).await;
         }
         "req" => {
             let (state, key, out) = (state.clone(), *key, out.clone());
             tokio::spawn(async move {
                 let device = current_device(&state, &key);
                 let (s, b) = loopback_req(&state, device.as_ref(), &key, &f).await;
-                let _ = out.send(json!({ "t": "res", "id": f.id, "s": s, "b": b }).to_string()).await;
+                let _ = out.send(pack(&json!({ "t": "res", "id": f.id, "s": s, "b": b }))).await;
             });
         }
         "open" => {
             let Some(device) = current_device(state, key) else {
-                let _ = out.send(json!({ "t": "close", "id": f.id, "code": 4401 }).to_string()).await;
+                let _ = out.send(pack(&json!({ "t": "close", "id": f.id, "code": 4401 }))).await;
                 return;
             };
             let (to_local, from_tunnel) = mpsc::unbounded_channel::<TMsg>();
@@ -162,14 +175,14 @@ async fn handle(state: &AppState, key: &[u8; 32], f: Frame, out: &mpsc::Sender<S
             tokio::spawn(async move {
                 let code = pump_stream(&state, &device, &path, id, from_tunnel, &out).await;
                 streams.lock().unwrap().remove(&id);
-                let _ = out.send(json!({ "t": "close", "id": id, "code": code }).to_string()).await;
+                let _ = out.send(pack(&json!({ "t": "close", "id": id, "code": code }))).await;
             });
         }
         "data" => {
             let msg = if let Some(d) = f.d {
                 TMsg::Text(d.into())
-            } else if let Some(x) = f.x.and_then(|x| B64.decode(x).ok()) {
-                TMsg::Binary(x.into())
+            } else if let Some(x) = f.x {
+                TMsg::Binary(x.into_vec().into())
             } else {
                 return;
             };
@@ -185,7 +198,7 @@ async fn handle(state: &AppState, key: &[u8; 32], f: Frame, out: &mpsc::Sender<S
 }
 
 /// Bridge one tunnel stream to a loopback WebSocket route. Returns the close code.
-async fn pump_stream(state: &AppState, device: &Device, path: &str, id: u64, mut from_tunnel: mpsc::UnboundedReceiver<TMsg>, out: &mpsc::Sender<String>) -> u16 {
+async fn pump_stream(state: &AppState, device: &Device, path: &str, id: u64, mut from_tunnel: mpsc::UnboundedReceiver<TMsg>, out: &mpsc::Sender<Vec<u8>>) -> u16 {
     if !path.starts_with('/') {
         return 4400;
     }
@@ -204,13 +217,13 @@ async fn pump_stream(state: &AppState, device: &Device, path: &str, id: u64, mut
     loop {
         tokio::select! {
             m = source.next() => {
-                let frame: Value = match m {
-                    Some(Ok(TMsg::Text(t))) => json!({ "t": "data", "id": id, "d": t.as_str() }),
-                    Some(Ok(TMsg::Binary(b))) => json!({ "t": "data", "id": id, "x": B64.encode(&b) }),
+                let frame: Vec<u8> = match m {
+                    Some(Ok(TMsg::Text(t))) => pack(&json!({ "t": "data", "id": id, "d": t.as_str() })),
+                    Some(Ok(TMsg::Binary(b))) => rmp_serde::to_vec_named(&BinChunk { t: "data", id, x: &b }).expect("msgpack encode of bytes"),
                     Some(Ok(TMsg::Close(_))) | None | Some(Err(_)) => return 1000,
                     Some(Ok(_)) => continue,
                 };
-                if out.send(frame.to_string()).await.is_err() { return 1001; }
+                if out.send(frame).await.is_err() { return 1001; }
             }
             m = from_tunnel.recv() => {
                 match m {
@@ -327,4 +340,39 @@ where
     let _ = code_tx.send(code);
     reader.abort();
     let _ = writer.await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    // Bytes produced by the phone's @msgpack/msgpack encoder (conn-mobile/src/lib/tunnel.ts).
+    const JS_DATA_BIN: &str = "83a174a464617461a2696403a178c40400ff0102";
+    const JS_REQ: &str = "84a174a3726571a2696407a16da3474554a170a92f76312f7374617465";
+
+    #[test]
+    fn decodes_phone_binary_chunk() {
+        let f: Frame = rmp_serde::from_slice(&unhex(JS_DATA_BIN)).unwrap();
+        assert_eq!(f.t, "data");
+        assert_eq!(f.id, 3);
+        assert_eq!(f.x.unwrap().into_vec(), vec![0u8, 255, 1, 2]);
+    }
+
+    #[test]
+    fn decodes_phone_request() {
+        let f: Frame = rmp_serde::from_slice(&unhex(JS_REQ)).unwrap();
+        assert_eq!((f.t.as_str(), f.id), ("req", 7));
+        assert_eq!(f.m.as_deref(), Some("GET"));
+        assert_eq!(f.p.as_deref(), Some("/v1/state"));
+    }
+
+    #[test]
+    fn binary_chunk_matches_phone_encoding() {
+        let bytes = rmp_serde::to_vec_named(&BinChunk { t: "data", id: 3, x: &[0, 255, 1, 2] }).unwrap();
+        assert_eq!(bytes, unhex(JS_DATA_BIN));
+    }
 }
