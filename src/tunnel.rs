@@ -13,8 +13,28 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
+use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as TMsg;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+/// Open a client WebSocket with Nagle's algorithm off. Tunnel frames are small and latency-sensitive,
+/// so batching them would add a delay to every keystroke.
+pub async fn connect_ws<R>(req: R) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, tokio_tungstenite::tungstenite::Error>
+where
+    R: IntoClientRequest + Unpin,
+{
+    let (ws, _) = tokio_tungstenite::connect_async(req).await?;
+    let tcp = match ws.get_ref() {
+        MaybeTlsStream::Plain(s) => Some(s),
+        MaybeTlsStream::Rustls(s) => Some(s.get_ref().0),
+        _ => None,
+    };
+    if let Some(s) = tcp {
+        let _ = s.set_nodelay(true);
+    }
+    Ok(ws)
+}
 
 /// Tunnel frames are MessagePack (PROTOCOL.md "Frames"). Text is a msgpack str, binary is a msgpack bin.
 #[derive(Deserialize)]
@@ -55,8 +75,8 @@ type Streams = Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<TMsg>>>>;
 pub async fn run(state: AppState, mut rx: mpsc::Receiver<Vec<u8>>, tx: mpsc::Sender<Vec<u8>>, via: &'static str, peer: Option<std::net::IpAddr>) -> u16 {
     let Some(msg1) = rx.recv().await else { return 1000 };
     let host_secret = state.config.lock().unwrap().host_secret();
-    let acc = match ht1::host_accept(&host_secret, &msg1) {
-        Ok(a) => a,
+    let pending = match ht1::host_read(&host_secret, &msg1) {
+        Ok(p) => p,
         Err(e) => {
             tracing::debug!("tunnel hello rejected ({via}): {e}");
             return 4403;
@@ -64,28 +84,35 @@ pub async fn run(state: AppState, mut rx: mpsc::Receiver<Vec<u8>>, tx: mpsc::Sen
     };
     // Replay protection: fresh timestamp and an ephemeral key we haven't seen.
     let now = now_ms();
-    if acc.ts_ms.abs_diff(now) > 120_000 {
+    if pending.ts_ms.abs_diff(now) > 120_000 {
         tracing::warn!("tunnel hello with a stale clock ({via}); check the phone's time");
         return 4408;
     }
     {
         let mut seen = state.seen_hellos.lock().unwrap();
         seen.retain(|_, t| now.saturating_sub(*t) < 600_000);
-        if seen.insert(acc.client_eph, now).is_some() {
+        if seen.insert(pending.client_eph, now).is_some() {
             tracing::warn!("replayed tunnel hello rejected ({via})");
             return 4403;
         }
     }
-    let client_key = acc.client_static;
+    let client_key = pending.client_static;
     let device = current_device(&state, &client_key);
     let welcome = json!({
-        "v": 1,
+        "v": 2,
         "paired": device.is_some(),
         "device": device.as_ref().map(|d| d.id.clone()),
         "scope": device.as_ref().map(|d| d.scope),
         "host": state.host.lock().unwrap().name.clone(),
     });
-    if tx.send(acc.msg2(welcome.to_string().as_bytes())).await.is_err() {
+    let (msg2, mut sealer, mut opener) = match pending.respond(welcome.to_string().as_bytes()) {
+        Ok(x) => x,
+        Err(e) => {
+            tracing::warn!("tunnel handshake failed ({via}): {e}");
+            return 4403;
+        }
+    };
+    if tx.send(msg2).await.is_err() {
         return 1000;
     }
     // Push goes only to phones that aren't connected.
@@ -98,7 +125,6 @@ pub async fn run(state: AppState, mut rx: mpsc::Receiver<Vec<u8>>, tx: mpsc::Sen
         "tunnel open via {via} ({})",
         device.as_ref().map(|d| d.name.clone()).unwrap_or_else(|| "unpaired device".into())
     );
-    let ht1::Accepted { tx: mut sealer, rx: mut opener, .. } = acc;
 
     // Single writer owns the sealing half; everything else sends plaintext JSON to it.
     let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(256);
@@ -206,7 +232,7 @@ async fn pump_stream(state: &AppState, device: &Device, path: &str, id: u64, mut
     let h = req.headers_mut();
     h.insert("x-conn-internal", state.internal_secret.parse().unwrap());
     h.insert("x-conn-device", device.id.parse().unwrap());
-    let (ws, _) = match tokio_tungstenite::connect_async(req).await {
+    let ws = match connect_ws(req).await {
         Ok(c) => c,
         Err(e) => {
             tracing::debug!("tunnel stream {path} failed: {e}");
@@ -247,7 +273,8 @@ async fn loopback_req(state: &AppState, device: Option<&Device>, client_key: &[u
     if device.is_none() && !pairing {
         return (401, json!({ "error": "unknown or revoked device" }).to_string());
     }
-    let mut rb = reqwest::Client::new()
+    let mut rb = state
+        .http
         .request(method.parse().unwrap_or(reqwest::Method::GET), format!("http://127.0.0.1:{}{}", state.port, path))
         .header("x-conn-internal", &state.internal_secret)
         .header("content-type", "application/json");

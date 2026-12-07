@@ -4,6 +4,7 @@
 mod api;
 mod claude;
 mod config;
+mod quic;
 mod features;
 mod host;
 mod lsp;
@@ -21,6 +22,7 @@ mod tunnel;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use axum::serve::ListenerExt;
 use config::{Config, DEFAULT_PORT};
 use std::net::SocketAddr;
 
@@ -164,7 +166,9 @@ async fn serve(port: u16, bind: &str, global_hooks: bool, relay: Option<String>,
     push::spawn(state.clone());
 
     let addr: SocketAddr = format!("{bind}:{port}").parse().context("bad --bind/--port")?;
-    let listener = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("binding {addr}"))?;
+    let listener = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("binding {addr}"))?.tap_io(|s| {
+        let _ = s.set_nodelay(true);
+    });
     tracing::info!("connd {} listening on {addr}", env!("CARGO_PKG_VERSION"));
 
     let first = state.config.lock().unwrap().devices.is_empty();
@@ -173,6 +177,16 @@ async fn serve(port: u16, bind: &str, global_hooks: bool, relay: Option<String>,
         print_pairing(&api::pairing_payload(&state, &p.code));
     } else {
         println!("Run `connd pair` to pair another phone.");
+    }
+
+    // QUIC on the same port number over UDP: roams across networks without a new handshake.
+    {
+        let qstate = state.clone();
+        tokio::spawn(async move {
+            if let Err(e) = quic::serve(qstate, addr).await {
+                tracing::warn!("QUIC tunnel disabled: {e:#}");
+            }
+        });
     }
 
     let app = api::router(state);

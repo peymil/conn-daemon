@@ -12,32 +12,64 @@ first and falls back to the relay (P6).
   `host_id = hex(sha256(host_static_pub))[0..20]`. Shown to the user as the fingerprint.
 - **Device static key**: X25519, created per app install, kept in Keychain/Keystore.
   Registered on the host at pairing; revoking the device deletes it.
-- **Ephemeral keys**: fresh X25519 pair per connection on both sides → forward secrecy.
+- **Ephemeral keys**: fresh X25519 pair per connection on both sides, and a fresh ML-KEM-768 key pair per
+  connection on the phone → forward secrecy.
 
-## Handshake
+## Handshake (protocol 2)
 
-`X(a, B)` is X25519. `HKDF` is HKDF-SHA256. `seal(k, n, pt, aad)` is XChaCha20-Poly1305.
+Noise_IK with a hybrid key exchange: X25519 plus ephemeral ML-KEM-768 (FIPS 203). Protocol name
+`Noise_IK_25519+MLKEM768_ChaChaPoly_SHA256`, prologue `conn-ht/2`. Hash is SHA-256; the cipher is
+ChaCha20-Poly1305 with the 12-byte nonce `0x00000000 ‖ u64 LE counter`. The chaining-key update is
+`HKDF(salt = ck, ikm, 64)`, split into `ck = okm[0..32]` and `k = okm[32..64]`, with the counter reset to 0.
+Every shared secret goes into the same chaining key, so the session stays secret if either X25519 or
+ML-KEM-768 holds. `h` is the handshake hash that `encrypt`/`decrypt` use as AAD and that every
+ciphertext is mixed into.
+
+The initial state is `h = SHA-256(name)`, `ck = h`, then `MixHash(prologue)` and `MixHash(host_static_pub)`
+(the IK pre-message: the phone already has the host key from the QR code or relay lookup).
 
 ```
-client → host  msg1 = 0x01 ‖ c_eph_pub[32] ‖ nonce[24] ‖ seal(k_init, nonce, c_static_pub[32] ‖ ts_ms[u64 LE], aad = c_eph_pub)
-               k_init = HKDF(ikm = X(c_eph, h_static), salt = "conn-ht1-init", info = c_eph_pub ‖ h_static_pub, 32)
+client → host  msg1 = 0x01 ‖ e_pub[32] ‖ kem_ek[1184] ‖ enc_s[48] ‖ enc_ts[24]   (1289 bytes)
+               MixHash(e_pub); MixHash(kem_ek)
+               MixKey(X(e, h_static))                  es
+               enc_s = EncryptAndHash(client_static_pub)
+               MixKey(X(client_static, h_static))      ss
+               enc_ts = EncryptAndHash(ts_ms[u64 LE])
 
-host           checks ts within ±120 s and that c_eph_pub was not seen in the last 10 min (replay).
-               ee = X(h_eph, c_eph) · es = X(h_static, c_eph) · se = X(h_eph, c_static)
-               okm = HKDF(ikm = ee ‖ es ‖ se, salt = "conn-ht1", info = c_eph_pub ‖ h_eph_pub ‖ c_static_pub ‖ h_static_pub, 64)
-               k_c2h = okm[0..32] · k_h2c = okm[32..64]
+host           checks the length and type; decrypts s and ts (any failure → reject); checks ts within ±120 s;
+               checks e_pub was not seen in the last 10 min (replay).
 
-host → client  msg2 = 0x02 ‖ h_eph_pub[32] ‖ seal(k_h2c, nonce(0), json, aad = h_eph_pub)
-               json = {"v":1,"paired":bool,"device":id|null,"scope":"full"|"read_approvals"|null,"host":name}
+host → client  msg2 = 0x02 ‖ e_r_pub[32] ‖ kem_ct[1088] ‖ enc_welcome   (variable length)
+               MixHash(e_r_pub)
+               MixKey(X(e_r, e_pub))                   ee
+               MixKey(X(e_r, client_static_pub))       se
+               (kem_ct, ss) = ML-KEM-768.Encaps(kem_ek)
+               MixHash(kem_ct); MixKey(ss)             kem
+               enc_welcome = EncryptAndHash(json)
+               json = {"v":2,"paired":bool,"device":id|null,"scope":"full"|"read_approvals"|null,"host":name}
+
+both           (k_c2h, k_h2c) = HKDF(salt = ck, ikm = "", 64) split into two 32-byte keys; counters start at 0.
 ```
 
-Only the real host can compute `es`; only the real device can compute `se`. A device key the host
-doesn't know gets `paired:false` and may only call `POST /v1/pair`.
+`X(a, B)` is X25519. The phone checks msg2 by decrypting `enc_welcome`; a failure means the host key is
+wrong (`host_key_mismatch`). The session is authenticated by the static DH terms (`es`, `ss`, `se`), so a
+host that doesn't know the device's key fails at the first frame. Only the real host can compute `es`,
+and only the real device can compute `ss`. A device key the host doesn't know gets `paired:false` and
+may only call `POST /v1/pair`.
+
+**Limit:** authentication is classical (X25519 only). ML-KEM protects confidentiality against a future
+quantum attacker who records traffic, but it doesn't stop an active quantum attacker from impersonating
+the host. Post-quantum authentication would need a signature scheme and a pinned ML-DSA key. That's a
+separate change.
+
+**Interop:** the phone (`conn-mobile/src/lib/ht1.ts`, `@noble/post-quantum`) and the daemon
+(`src/ht1.rs`, `ml-kem` 0.3.4) were checked against a live `connd`: pairing and `GET /v1/state` over
+the tunnel both succeed.
 
 ## Frames
 
-After the handshake every WebSocket binary frame is `seal(k_dir, nonce(counter), plaintext, aad = "")`.
-`nonce(n)` is 24 bytes: `n` as u64 little-endian, then 16 zero bytes. Counters start at 0 for
+After the handshake every WebSocket binary frame is `seal(k_dir, nonce(counter), plaintext, aad = "")`
+with ChaCha20-Poly1305. `nonce(n)` is 12 bytes: 4 zero bytes, then `n` as u64 little-endian. Counters start at 0 for
 client→host and at 1 for host→client (0 was msg2), increment per frame, and must arrive in order.
 A frame that fails to open closes the tunnel.
 

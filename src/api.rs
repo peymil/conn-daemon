@@ -541,8 +541,21 @@ async fn session_io_ws(
         if session.info().exited.is_some() {
             let _ = tx.send(Message::Text(json!({ "type": "exit", "code": session.info().exited }).to_string().into())).await;
         }
+        // Echo state tells the phone when local echo is safe (off during password prompts).
+        let mut echo = session.echo_on();
+        if tx.send(Message::Text(json!({ "type": "echo", "on": echo }).to_string().into())).await.is_err() {
+            return;
+        }
+        let mut echo_tick = tokio::time::interval(Duration::from_millis(200));
         loop {
             tokio::select! {
+                _ = echo_tick.tick() => {
+                    let now = session.echo_on();
+                    if now != echo {
+                        echo = now;
+                        if tx.send(Message::Text(json!({ "type": "echo", "on": echo }).to_string().into())).await.is_err() { break; }
+                    }
+                }
                 chunk = out.recv() => match chunk {
                     Ok(Some(data)) => {
                         if tx.send(Message::Binary(Bytes::from(data.as_ref().clone()))).await.is_err() { break; }

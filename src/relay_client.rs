@@ -20,7 +20,7 @@ struct Ctl {
 
 /// A preview connection: the relay speaks HTTP over this channel; we pipe it to the dev server.
 async fn serve_preview(data: String, tok: String) {
-    let Ok((ws, _)) = tokio_tungstenite::connect_async(&data).await else { return };
+    let Ok(ws) = crate::tunnel::connect_ws(&data).await else { return };
     let (mut sink, mut source) = ws.split();
     let target = crate::features::relay_preview_port(&tok);
     let tcp = match target {
@@ -99,8 +99,8 @@ pub fn spawn(state: AppState) {
             let base = ws_base(&relay);
             let url = format!("{base}/v1/host/{id}?secret={secret}&pub={}", ht1::hex(&host_pub));
             set_status(&state, "connecting");
-            match tokio_tungstenite::connect_async(&url).await {
-                Ok((ws, _)) => {
+            match crate::tunnel::connect_ws(&url).await {
+                Ok(ws) => {
                     attempt = 0;
                     set_status(&state, "online");
                     tracing::info!("relay connected: {base} (host id {id})");
@@ -118,8 +118,8 @@ pub fn spawn(state: AppState) {
                                             let data = format!("{base}/v1/host/{id}/ch/{}?secret={secret}", c.ch);
                                             let st = state.clone();
                                             tokio::spawn(async move {
-                                                match tokio_tungstenite::connect_async(&data).await {
-                                                    Ok((ws, _)) => crate::tunnel::serve_tungstenite(st, ws).await,
+                                                match crate::tunnel::connect_ws(&data).await {
+                                                    Ok(ws) => crate::tunnel::serve_tungstenite(st, ws).await,
                                                     Err(e) => tracing::warn!("relay data channel failed: {e}"),
                                                 }
                                             });

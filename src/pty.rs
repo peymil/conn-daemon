@@ -3,19 +3,23 @@
 
 use anyhow::{Context, Result};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::num::NonZeroU16;
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 
-const SCROLLBACK_BYTES: usize = 512 * 1024;
+/// Scrollback rows kept by the emulator (history a reattaching phone does not replay).
+const SCROLLBACK_ROWS: usize = 2_000;
 
 pub struct PtySession {
     pub info: Mutex<crate::state::SessionInfo>,
     writer: Mutex<Box<dyn Write + Send>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     child: Mutex<Box<dyn Child + Send + Sync>>,
-    scrollback: Mutex<VecDeque<u8>>,
+    /// Headless terminal state. Clients that attach get this screen, not a byte replay
+    /// (the byte stream can start mid-escape-sequence, and it grows without bound).
+    screen: Mutex<vt100::Parser>,
     /// Live output; `None` marks the end of the stream (process exited).
     pub output: broadcast::Sender<Option<Arc<Vec<u8>>>>,
 }
@@ -67,7 +71,11 @@ impl PtySession {
             writer: Mutex::new(writer),
             master: Mutex::new(pair.master),
             child: Mutex::new(child),
-            scrollback: Mutex::new(VecDeque::with_capacity(64 * 1024)),
+            screen: Mutex::new(vt100::Parser::new(
+                NonZeroU16::new(spec.rows.max(1)).unwrap(),
+                NonZeroU16::new(spec.cols.max(1)).unwrap(),
+                SCROLLBACK_ROWS,
+            )),
             output,
         });
 
@@ -80,14 +88,7 @@ impl PtySession {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         let chunk = buf[..n].to_vec();
-                        {
-                            let mut sb = s.scrollback.lock().unwrap();
-                            sb.extend(&chunk);
-                            let excess = sb.len().saturating_sub(SCROLLBACK_BYTES);
-                            if excess > 0 {
-                                sb.drain(..excess);
-                            }
-                        }
+                        s.screen.lock().unwrap().process(&chunk);
                         let _ = s.output.send(Some(Arc::new(chunk)));
                     }
                 }
@@ -100,8 +101,9 @@ impl PtySession {
         Ok(session)
     }
 
+    /// Escape sequences that paint the current screen, modes and cursor on a fresh terminal.
     pub fn snapshot(&self) -> Vec<u8> {
-        self.scrollback.lock().unwrap().iter().copied().collect()
+        self.screen.lock().unwrap().screen().state_formatted().into_bytes()
     }
 
     pub fn write(&self, data: &[u8]) -> Result<()> {
@@ -129,6 +131,9 @@ impl PtySession {
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
         self.master.lock().unwrap().resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })?;
+        if let (Some(r), Some(c)) = (NonZeroU16::new(rows), NonZeroU16::new(cols)) {
+            self.screen.lock().unwrap().set_size(r, c);
+        }
         Ok(())
     }
 
@@ -136,7 +141,56 @@ impl PtySession {
         let _ = self.child.lock().unwrap().kill();
     }
 
+    /// Whether the phone may predict typed characters. A password prompt is the one case where it must
+    /// not: the program turns ECHO off but keeps canonical line mode (ICANON) on. Line editors such as
+    /// readline also turn ECHO off, but they run with ICANON off and echo the input themselves, so the
+    /// prediction is confirmed by their output. Reported as `echo` in the io stream.
+    pub fn echo_on(&self) -> bool {
+        use nix::sys::termios::LocalFlags;
+        self.master
+            .lock()
+            .unwrap()
+            .get_termios()
+            .map(|t| t.local_flags.contains(LocalFlags::ECHO) || !t.local_flags.contains(LocalFlags::ICANON))
+            .unwrap_or(true)
+    }
+
     pub fn info(&self) -> crate::state::SessionInfo {
         self.info.lock().unwrap().clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// A reattaching client replays `snapshot()` into a fresh terminal; it must end up with the same screen.
+    #[test]
+    fn snapshot_rebuilds_the_live_screen() {
+        let spec = SpawnSpec {
+            kind: "test".into(),
+            title: "t".into(),
+            program: "sh".into(),
+            args: vec!["-c".into(), "printf 'line one\\r\\n\\033[1;31mred\\033[0m end\\r\\n\\033[2J\\033[Hfinal screen'; sleep 0.3".into()],
+            cwd: "/".into(),
+            env: HashMap::new(),
+            cols: 40,
+            rows: 6,
+        };
+        let s = PtySession::spawn("snap-test".into(), spec, |_| {}).unwrap();
+        let mut rx = s.output.subscribe();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // Wait until the output has been processed (the reader is async), then take the snapshot.
+        while Instant::now() < deadline && s.snapshot().is_empty() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        let live = s.screen.lock().unwrap().screen().contents();
+        let mut fresh = vt100::Parser::new(NonZeroU16::new(6).unwrap(), NonZeroU16::new(40).unwrap(), 0);
+        fresh.process(&s.snapshot());
+        assert_eq!(fresh.screen().contents(), live);
+        assert!(live.contains("final screen"), "screen was: {live:?}");
+        let _ = rx.try_recv();
     }
 }

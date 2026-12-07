@@ -137,6 +137,8 @@ pub struct AppState {
     pub seen_hellos: Arc<Mutex<HashMap<[u8; 32], u64>>>,
     /// Relay connection state for diagnostics.
     pub relay_status: Arc<Mutex<String>>,
+    /// Shared HTTP client for tunneled requests: one connection pool, not one per request.
+    pub http: reqwest::Client,
 }
 
 impl AppState {
@@ -154,6 +156,7 @@ impl AppState {
             revocations,
             seen_hellos: Arc::new(Mutex::new(HashMap::new())),
             relay_status: Arc::new(Mutex::new("off".into())),
+            http: reqwest::Client::new(),
         }
     }
 
