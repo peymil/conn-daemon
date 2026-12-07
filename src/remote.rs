@@ -25,10 +25,9 @@ pub fn router() -> Router<AppState> {
 }
 
 /// The GitHub repo releases come from, set at build time by CI (`CONN_REPO=owner/repo`).
-pub fn install_command(relay: &str) -> Option<String> {
+pub fn install_command() -> Option<String> {
     let repo = option_env!("CONN_REPO")?;
-    let relay = if relay.is_empty() { String::new() } else { format!(" --relay {relay}") };
-    Some(format!("curl -fsSL https://github.com/{repo}/releases/latest/download/install.sh | sh -s --{relay}"))
+    Some(format!("curl -fsSL https://github.com/{repo}/releases/latest/download/install.sh | sh -s --"))
 }
 
 /// `user@host`, `host`, `host:port`-free aliases. No leading dash (would be an ssh option), no spaces or shell characters.
@@ -69,14 +68,13 @@ pub fn parse_ssh_config(text: &str) -> Vec<Value> {
     out
 }
 
-async fn ssh_hosts(State(state): State<AppState>) -> Json<Value> {
+async fn ssh_hosts() -> Json<Value> {
     let home = dirs::home_dir().unwrap_or_default();
     let text = tokio::fs::read_to_string(home.join(".ssh/config")).await.unwrap_or_default();
-    let relay = state.config.lock().unwrap().relay.clone();
     Json(json!({
         "ssh": crate::platform::which("ssh").is_some(),
         "hosts": parse_ssh_config(&text),
-        "install": install_command(&relay),
+        "install": install_command(),
     }))
 }
 

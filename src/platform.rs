@@ -129,12 +129,8 @@ fn exe() -> Result<PathBuf> {
     std::env::current_exe().context("can't find connd's own path")
 }
 
-fn serve_args(relay: Option<&str>) -> Vec<String> {
-    let mut a = vec!["serve".to_string()];
-    if let Some(r) = relay {
-        a.extend(["--relay".to_string(), r.to_string()]);
-    }
-    a
+fn serve_args() -> Vec<String> {
+    vec!["serve".to_string()]
 }
 
 fn run(cmd: &str, args: &[&str]) -> Result<()> {
@@ -148,9 +144,9 @@ fn xml(s: &str) -> String {
 }
 
 /// Start connd at login for this user only. Returns what was written, for the message.
-pub fn service_install(relay: Option<&str>) -> Result<String> {
+pub fn service_install() -> Result<String> {
     let exe = exe()?;
-    let args = serve_args(relay);
+    let args = serve_args();
     if cfg!(target_os = "macos") {
         let home = dirs::home_dir().context("no home dir")?;
         let path = home.join("Library/LaunchAgents/dev.conn.connd.plist");

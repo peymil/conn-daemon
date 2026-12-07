@@ -3,20 +3,17 @@
 # pairing code. Linux and macOS, x86_64 and arm64. No root needed.
 #
 #   curl -fsSL https://github.com/OWNER/REPO/releases/latest/download/install.sh | sh
-#   … | sh -s -- --relay wss://relay.example.com      register with a relay (pair from anywhere)
 #   … | sh -s -- --no-service                          just install the binaries
 #   … | sh -s -- --version v0.2.0                      a specific release
 set -eu
 
 REPO="${CONN_REPO:-__CONN_REPO__}"
 VERSION=latest
-RELAY=""
 SERVICE=1
 BIN_DIR="${CONN_BIN_DIR:-$HOME/.local/bin}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --relay) RELAY="$2"; shift 2 ;;
     --no-service) SERVICE=0; shift ;;
     --version) VERSION="$2"; shift 2 ;;
     --bin-dir) BIN_DIR="$2"; shift 2 ;;
@@ -82,11 +79,7 @@ case ":$PATH:" in
 esac
 
 if [ "$SERVICE" = 1 ]; then
-  if [ -n "$RELAY" ]; then
-    "$BIN_DIR/connd" service install --relay "$RELAY"
-  else
-    "$BIN_DIR/connd" service install
-  fi
+  "$BIN_DIR/connd" service install
   # Give the daemon a moment to come up, then show a pairing code.
   i=0
   while [ $i -lt 10 ]; do

@@ -15,7 +15,6 @@ mod remote;
 mod ht1;
 mod pty;
 mod ratelimit;
-mod relay_client;
 mod risk;
 mod state;
 mod tunnel;
@@ -46,9 +45,6 @@ enum Cmd {
         /// show up too (approvals only). Off by default: connd-started agents get hooks via --settings.
         #[arg(long)]
         global_hooks: bool,
-        /// Relay to register with (e.g. wss://relay.example.com). Saved for next time; "off" clears it.
-        #[arg(long)]
-        relay: Option<String>,
         /// Also serve the plain HTTP API to the LAN (dev/web only; phones use the encrypted tunnel).
         #[arg(long)]
         lan_http: bool,
@@ -79,11 +75,7 @@ enum Cmd {
 #[derive(Subcommand)]
 enum ServiceCmd {
     /// Install and start it now.
-    Install {
-        /// Relay to register with, passed to `connd serve --relay`.
-        #[arg(long)]
-        relay: Option<String>,
-    },
+    Install,
     /// Stop it and remove the login item.
     Uninstall,
 }
@@ -93,8 +85,8 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt().with_target(false).init();
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cli = Cli::parse();
-    match cli.cmd.unwrap_or(Cmd::Serve { port: DEFAULT_PORT, bind: "0.0.0.0".into(), global_hooks: false, relay: None, lan_http: false }) {
-        Cmd::Serve { port, bind, global_hooks, relay, lan_http } => serve(port, &bind, global_hooks, relay, lan_http).await,
+    match cli.cmd.unwrap_or(Cmd::Serve { port: DEFAULT_PORT, bind: "0.0.0.0".into(), global_hooks: false, lan_http: false }) {
+        Cmd::Serve { port, bind, global_hooks, lan_http } => serve(port, &bind, global_hooks, lan_http).await,
         Cmd::Pair { port } => pair(port).await,
         Cmd::InstallHooks { port } => {
             let cfg = Config::load()?;
@@ -133,8 +125,8 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Service { action: ServiceCmd::Install { relay } } => {
-            let what = platform::service_install(relay.as_deref())?;
+        Cmd::Service { action: ServiceCmd::Install } => {
+            let what = platform::service_install()?;
             println!("connd will start at login: {what}\nPair a phone with `connd pair`.");
             Ok(())
         }
@@ -145,12 +137,8 @@ async fn main() -> Result<()> {
     }
 }
 
-async fn serve(port: u16, bind: &str, global_hooks: bool, relay: Option<String>, lan_http: bool) -> Result<()> {
-    let mut cfg = Config::load()?;
-    if let Some(r) = relay {
-        cfg.relay = if r == "off" { String::new() } else { r };
-        cfg.save()?;
-    }
+async fn serve(port: u16, bind: &str, global_hooks: bool, lan_http: bool) -> Result<()> {
+    let cfg = Config::load()?;
     println!("Host fingerprint: {}", ht1::host_id(&cfg.host_pub()));
     claude::write_session_settings(port, &cfg.hook_secret)?;
     if global_hooks {
@@ -161,7 +149,6 @@ async fn serve(port: u16, bind: &str, global_hooks: bool, relay: Option<String>,
     }
     let state = state::AppState::new(cfg, port, lan_http);
     host::spawn_monitor(state.clone());
-    relay_client::spawn(state.clone());
     features::spawn(state.clone());
     push::spawn(state.clone());
 
@@ -221,10 +208,7 @@ fn print_pairing(payload: &serde_json::Value) {
     println!("  Scan with Conn, or enter:");
     let lan: Vec<&str> = payload["lan"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).map(|s| s.trim_start_matches("ws://")).collect()).unwrap_or_default();
     let lan = lan.join(", ");
-    match payload["relay"].as_str() {
-        Some(_) => println!("    host  {lan}   (or host id {} over the relay)", payload["id"].as_str().unwrap_or("")),
-        None => println!("    host  {lan}"),
-    }
+    println!("    host  {lan}");
     println!("    id    {}   (check the app shows the same)", payload["id"].as_str().unwrap_or(""));
     println!("    code  {} {}", &code[..4.min(code.len())], &code[4.min(code.len())..]);
     println!("  The code works once and expires in 10 minutes.\n");

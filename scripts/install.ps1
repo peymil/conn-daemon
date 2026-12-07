@@ -2,9 +2,7 @@
 # print a pairing code. No admin rights needed.
 #
 #   irm https://github.com/OWNER/REPO/releases/latest/download/install.ps1 | iex
-#   $env:CONN_RELAY = "wss://relay.example.com"; irm …/install.ps1 | iex     register with a relay
 param(
-  [string]$Relay = $env:CONN_RELAY,
   [string]$Version = "latest",
   [switch]$NoService
 )
@@ -45,7 +43,7 @@ try {
 
   if (-not $NoService) {
     $connd = Join-Path $dest "connd.exe"
-    if ($Relay) { & $connd service install --relay $Relay } else { & $connd service install }
+    & $connd service install
     for ($i = 0; $i -lt 10; $i++) {
       & $connd pair 2>$null
       if ($LASTEXITCODE -eq 0) { break }

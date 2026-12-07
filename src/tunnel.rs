@@ -1,5 +1,5 @@
 //! HT1 tunnel server (PROTOCOL.md). Transport-agnostic: it reads and writes raw binary frames on
-//! channels, so the same code serves direct LAN WebSockets and relay data connections.
+//! channels, so the same code serves every direct WebSocket connection.
 //! Requests and streams inside the tunnel are replayed against our own routes on loopback, as the
 //! device that owns the tunnel key, so every gateway route works through the tunnel unchanged.
 
@@ -118,7 +118,7 @@ pub async fn run(state: AppState, mut rx: mpsc::Receiver<Vec<u8>>, tx: mpsc::Sen
     // Push goes only to phones that aren't connected.
     let _live = device.as_ref().map(|d| crate::push::LiveGuard::new(&d.id));
     if let Some(d) = &device {
-        // LAN tunnels record the phone's address for preview forwards; a relay tunnel clears it.
+        // Record the phone's address for preview forwards.
         crate::features::note_peer(&d.id, peer);
     }
     tracing::info!(
@@ -268,7 +268,7 @@ async fn loopback_req(state: &AppState, device: Option<&Device>, client_key: &[u
     if !path.starts_with('/') {
         return (400, json!({ "error": "bad path" }).to_string());
     }
-    // An unpaired key may only pair; the code travels inside the tunnel, never past the relay.
+    // An unpaired key may only pair; the code travels inside the tunnel.
     let pairing = method == "POST" && path == "/v1/pair";
     if device.is_none() && !pairing {
         return (401, json!({ "error": "unknown or revoked device" }).to_string());
@@ -326,44 +326,6 @@ pub async fn serve_axum(state: AppState, ws: axum::extract::ws::WebSocket, peer:
         let _ = sink.send(Message::Close(Some(axum::extract::ws::CloseFrame { code, reason: "".into() }))).await;
     });
     let code = run(state, in_rx, out_tx, "lan", peer).await;
-    let _ = code_tx.send(code);
-    reader.abort();
-    let _ = writer.await;
-}
-
-/// Adapter: serve a tunnel over a tungstenite client socket (relay data connection).
-pub async fn serve_tungstenite<S>(state: AppState, ws: tokio_tungstenite::WebSocketStream<S>)
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    let (mut sink, mut source) = ws.split();
-    let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(256);
-    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(256);
-    let reader = tokio::spawn(async move {
-        while let Some(Ok(m)) = source.next().await {
-            match m {
-                TMsg::Binary(b) => {
-                    if in_tx.send(b.to_vec()).await.is_err() {
-                        break;
-                    }
-                }
-                TMsg::Close(_) => break,
-                _ => {}
-            }
-        }
-    });
-    let (code_tx, code_rx) = tokio::sync::oneshot::channel::<u16>();
-    let writer = tokio::spawn(async move {
-        while let Some(b) = out_rx.recv().await {
-            if sink.send(TMsg::Binary(b.into())).await.is_err() {
-                return;
-            }
-        }
-        let code = code_rx.await.unwrap_or(1000);
-        let frame = tokio_tungstenite::tungstenite::protocol::CloseFrame { code: code.into(), reason: "".into() };
-        let _ = sink.send(TMsg::Close(Some(frame))).await;
-    });
-    let code = run(state, in_rx, out_tx, "relay", None).await;
     let _ = code_tx.send(code);
     reader.abort();
     let _ = writer.await;

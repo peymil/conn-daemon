@@ -223,54 +223,13 @@ pub fn note_peer(device_id: &str, ip: Option<IpAddr>) {
 #[derive(Deserialize)]
 struct ForwardReq {
     port: u16,
-    /// "relay": a preview link through the relay (not end-to-end encrypted; the phone asks first).
-    #[serde(default)]
-    via: Option<String>,
-}
-
-struct RelayPreview {
-    port: u16,
-    last_used: Instant,
-}
-
-/// Preview tokens handed out for the relay path. The relay only learns a token when the phone
-/// opens the link; tokens die after an hour unused.
-static RELAY_PREVIEWS: LazyLock<Mutex<HashMap<String, RelayPreview>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// The local port behind a relay preview token, if it's still valid. Refreshes it.
-pub fn relay_preview_port(token: &str) -> Option<u16> {
-    let mut m = RELAY_PREVIEWS.lock().unwrap();
-    m.retain(|_, p| p.last_used.elapsed() < Duration::from_secs(3600));
-    let p = m.get_mut(token)?;
-    p.last_used = Instant::now();
-    Some(p.port)
-}
-
-fn relay_preview(state: &AppState, me: &Device, port: u16) -> ApiResult<Json<Value>> {
-    let (relay, host_pub) = {
-        let c = state.config.lock().unwrap();
-        (c.relay.clone(), c.host_pub())
-    };
-    if relay.is_empty() || state.relay_status.lock().unwrap().as_str() != "online" {
-        return Err(err(StatusCode::CONFLICT, "relay_offline"));
-    }
-    let token = crate::config::random_token().chars().filter(|c| c.is_ascii_alphanumeric()).take(40).collect::<String>();
-    RELAY_PREVIEWS.lock().unwrap().insert(token.clone(), RelayPreview { port, last_used: Instant::now() });
-    let http = crate::relay_client::ws_base(&relay).replacen("wss://", "https://", 1).replacen("ws://", "http://", 1);
-    let url = format!("{http}/p/{}-{token}/", crate::ht1::host_id(&host_pub));
-    tracing::info!("relay preview for :{port} issued to {} (not end-to-end encrypted)", me.name);
-    Ok(Json(json!({ "port": port, "url": url, "via": "relay" })))
 }
 
 /// Expose a localhost dev server to the phone that asked, on its LAN path only. A raw TCP splice
 /// (so websockets/HMR work) on an ephemeral port that accepts connections only from the address
-/// of that device's tunnel, and closes after an hour unused. Over the relay this is refused:
-/// the relay must never see plaintext.
-async fn create_forward(State(state): State<AppState>, Extension(me): Extension<Device>, Json(req): Json<ForwardReq>) -> ApiResult<Json<Value>> {
+/// of that device's tunnel, and closes after an hour unused.
+async fn create_forward(Extension(me): Extension<Device>, Json(req): Json<ForwardReq>) -> ApiResult<Json<Value>> {
     require_full(&me)?;
-    if req.via.as_deref() == Some("relay") {
-        return relay_preview(&state, &me, req.port);
-    }
     let Some(peer) = PEERS.lock().unwrap().get(&me.id).copied() else {
         return Err(err(StatusCode::CONFLICT, "needs_lan"));
     };
@@ -689,8 +648,6 @@ async fn get_settings(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "host_id": crate::ht1::host_id(&pubkey),
         "host_key": crate::ht1::hex(&pubkey),
-        "relay": cfg.relay,
-        "relay_status": state.relay_status.lock().unwrap().clone(),
         "keep_awake": cfg.keep_awake,
         "push_detail": cfg.push_detail,
         "inhibiting": *INHIBITING.lock().unwrap(),

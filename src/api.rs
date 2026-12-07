@@ -1,5 +1,5 @@
 //! Gateway API (PRODUCT.md §7). Phones reach it only through the HT1 tunnel (`/v1/tunnel` on the
-//! LAN or via the relay); the tunnel replays requests here on loopback as the paired device.
+//! LAN or Tailscale); the tunnel replays requests here on loopback as the paired device.
 //! Plain HTTP from the LAN is refused unless `--lan-http` (dev/web).
 
 use crate::claude;
@@ -81,15 +81,12 @@ async fn lan_guard(State(state): State<AppState>, req: Request, next: Next) -> R
 /// Unauthenticated: lets a phone on the LAN learn our tunnel key for manual pairing. The user
 /// compares `id` with the fingerprint `connd pair` printed.
 async fn hello(State(state): State<AppState>) -> Json<Value> {
-    let (pubkey, relay) = {
-        let c = state.config.lock().unwrap();
-        (c.host_pub(), c.relay.clone())
-    };
+    let pubkey = state.config.lock().unwrap().host_pub();
     let name = state.host.lock().unwrap().name.clone();
     // Manual entry starts here, so it must offer the same address list as the QR code.
     let ip = state.host.lock().unwrap().lan_ip.clone().unwrap_or_else(|| "127.0.0.1".into());
     let lan = lan_addrs(state.port, &ip);
-    Json(json!({ "v": 2, "id": crate::ht1::host_id(&pubkey), "hk": crate::ht1::hex(&pubkey), "name": name, "relay": relay, "lan": lan }))
+    Json(json!({ "v": 2, "id": crate::ht1::host_id(&pubkey), "hk": crate::ht1::hex(&pubkey), "name": name, "lan": lan }))
 }
 
 /// Every `ws://` address this computer can be reached on: LAN interfaces first, then Tailscale.
@@ -195,23 +192,16 @@ pub fn new_pairing(state: &AppState) -> Pairing {
 pub fn pairing_payload(state: &AppState, code: &str) -> Value {
     let host = state.host.lock().unwrap().clone();
     let ip = host.lan_ip.clone().unwrap_or_else(|| "127.0.0.1".into());
-    let (pubkey, relay) = {
-        let c = state.config.lock().unwrap();
-        (c.host_pub(), c.relay.clone())
-    };
+    let pubkey = state.config.lock().unwrap().host_pub();
     let lan = lan_addrs(state.port, &ip);
-    let mut v = json!({
+    json!({
         "v": 2,
         "id": crate::ht1::host_id(&pubkey),
         "hk": crate::ht1::hex(&pubkey),
         "name": host.name,
         "code": code,
         "lan": lan,
-    });
-    if !relay.is_empty() {
-        v["relay"] = json!(crate::relay_client::ws_base(&relay));
-    }
-    v
+    })
 }
 
 /// `connd pair` asks the running daemon for a fresh code. Loopback only.
@@ -466,8 +456,7 @@ pub(crate) async fn spawn_session(state: &AppState, req: CreateSession) -> ApiRe
             }
             let mut args = vec!["-t".to_string(), target.clone()];
             if req.install {
-                let relay = state.config.lock().unwrap().relay.clone();
-                let cmd = crate::remote::install_command(&relay).ok_or_else(|| err(StatusCode::UNPROCESSABLE_ENTITY, "this connd build doesn't know where releases are published"))?;
+                let cmd = crate::remote::install_command().ok_or_else(|| err(StatusCode::UNPROCESSABLE_ENTITY, "this connd build doesn't know where releases are published"))?;
                 args.push(format!("{cmd}; exec \"${{SHELL:-sh}}\" -l"));
             }
             let (p, a) = crate::platform::command_for("ssh", args);

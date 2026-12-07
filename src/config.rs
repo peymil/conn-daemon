@@ -1,4 +1,4 @@
-//! Persistent daemon config (0600): host tunnel key, paired devices, relay registration, hook secret.
+//! Persistent daemon config (0600): host tunnel key, paired devices, hook secret.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -39,12 +39,6 @@ pub struct Config {
     /// X25519 host static secret (hex). Its public half is the host's identity.
     #[serde(default)]
     pub host_key: String,
-    /// Relay URL (wss://…); empty = LAN only.
-    #[serde(default)]
-    pub relay: String,
-    /// Secret pinned at the relay on first registration of our host id.
-    #[serde(default)]
-    pub relay_secret: String,
     /// MAC addresses of other machines this host may wake (PRODUCT.md S12).
     #[serde(default)]
     pub wake_targets: Vec<WakeTarget>,
@@ -126,10 +120,6 @@ impl Config {
         }
         if self.host_key.is_empty() {
             self.host_key = crate::ht1::hex(x25519_dalek::StaticSecret::random().as_bytes());
-            changed = true;
-        }
-        if self.relay_secret.is_empty() {
-            self.relay_secret = random_token();
             changed = true;
         }
         changed
