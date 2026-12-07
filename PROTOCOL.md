@@ -1,10 +1,9 @@
 # Conn tunnel protocol (HT1)
 
 Everything the phone does with a host goes through one end-to-end encrypted tunnel (PRODUCT.md P5).
-The tunnel runs over a WebSocket (binary frames), either **direct** to `connd` on the LAN
-(`ws://<lan-ip>:7420/v1/tunnel`) or through **`conn-relay`** (`wss://<relay>/v1/connect/<host-id>`),
-which only splices sealed bytes. Same handshake and framing on both paths; the app tries direct
-first and falls back to the relay (P6).
+The tunnel runs over a WebSocket (binary frames) directly to `connd`, at any address the host
+offers (`ws://<ip>:7420/v1/tunnel` for each LAN, Tailscale or WireGuard address). The app dials all
+of them at once and keeps the one that answers fastest. There is no relay.
 
 ## Keys
 
@@ -26,7 +25,7 @@ ML-KEM-768 holds. `h` is the handshake hash that `encrypt`/`decrypt` use as AAD 
 ciphertext is mixed into.
 
 The initial state is `h = SHA-256(name)`, `ck = h`, then `MixHash(prologue)` and `MixHash(host_static_pub)`
-(the IK pre-message: the phone already has the host key from the QR code or relay lookup).
+(the IK pre-message: the phone already has the host key from the QR code or `GET /v1/hello`).
 
 ```
 client → host  msg1 = 0x01 ‖ e_pub[32] ‖ kem_ek[1184] ‖ enc_s[48] ‖ enc_ts[24]   (1289 bytes)
@@ -100,31 +99,18 @@ frame, so the phone must be updated together with `connd`.
 `connd` serves `req`/`open` by calling its own HTTP/WS routes on loopback as that device, so every
 route in the gateway API works through the tunnel unchanged.
 
-## Relay
-
-`conn-relay` is open source and self-hostable. It never sees keys or plaintext.
-
-```
-host control   WS /v1/host/<host-id>?secret=<s>&pub=<hex>   first registration wins; secret is pinned
-               relay → host  {"t":"open","ch":"<id>"}       a phone wants a tunnel
-host data      WS /v1/host/<host-id>/ch/<id>?secret=<s>      relay splices it to the waiting phone
-phone          WS /v1/connect/<host-id>                      close 4404 = host offline
-lookup         GET /v1/hosts/<host-id>                       {"pub":hex,"online":bool} for manual pairing
-```
-
 ## Pairing
 
 `connd pair` prints a QR code with `{"v":2,"id":host_id,"hk":host_static_pub,"name":…,"code":"12345678",
-"lan":["ws://ip:7420"],"relay":"wss://…"}`. The phone opens a tunnel with a new device key, gets
+"lan":["ws://ip:7420", "ws://100.x.y.z:7420", …]}`, one entry per address the computer has. The phone opens a tunnel with a new device key, gets
 `paired:false`, and sends `POST /v1/pair {"code","device_name"}` inside it. The code never leaves the
-tunnel, so the relay can't see or replay it. Manual pairing fetches the host key from
-`GET /v1/hello` (LAN) or the relay lookup and shows `host_id` so the user can compare it with the
-one `connd` printed.
+tunnel. Manual pairing fetches the host key and the same `lan` list from `GET /v1/hello` and shows
+`host_id` so the user can compare it with the one `connd` printed.
 
 ## Close codes
 
 The host closes a tunnel with a code the app turns into a specific error:
-`4401` revoked device · `4403` hello rejected / host key mismatch · `4404` host offline (relay) ·
+`4401` revoked device · `4403` hello rejected / host key mismatch · `4404` unknown route ·
 `4408` clock skew · `4429` busy · `4504` host didn't answer.
 
 ## Versions and capabilities
@@ -139,13 +125,12 @@ daemon doesn't know answers an empty 404, which the app shows as "update connd".
 
 | Route | What |
 |---|---|
-| `GET /v1/servers` · `POST /v1/forwards {port}` | dev servers on the host; a per-device LAN forward (409 `needs_lan` over the relay) |
+| `GET /v1/servers` · `POST /v1/forwards {port}` | dev servers on the host; a per-device forward to the phone's address (409 `needs_lan` if the phone isn't on a direct address) |
 | `GET /v1/git/{status,log}?path=` · `POST /v1/git/{commit,push,pr}` | review & ship |
 | `GET /v1/workspaces` | repos and worktrees |
 | `GET /v1/files/read?path=` · `POST /v1/files/write {path,content,base_sha}` | 2 MB text files; `base_sha` mismatch → 409 `changed_on_host` |
 | `GET /v1/files/read?path=&since=<sha>` | `{unchanged:true}` while the host still has that version: the editor's cheap watch |
 | `GET /v1/files/search?root=&q=` | fuzzy file search (`git ls-files`, else a bounded walk) |
-| `POST /v1/forwards {port, via:"relay"}` | a preview link through the relay (see below) |
 | `GET/POST/DELETE /v1/push` | this device's Expo push token |
 | `GET /v1/ssh/hosts` | `~/.ssh/config` aliases, whether `ssh` exists, the connd install command |
 | `GET/POST /v1/accounts` · `DELETE /v1/accounts/{name}` | extra Claude Code accounts (separate `CLAUDE_CONFIG_DIR`s) |
@@ -153,7 +138,7 @@ daemon doesn't know answers an empty 404, which the app shows as "update connd".
 | `POST /v1/lsp/diagnostics {path,content,wait_ms?}` | diagnostics for the unsaved buffer; 404 `lsp_missing` with an install hint |
 | `POST /v1/lsp/complete {path,content,line,character}` | completions at the cursor (UTF-16 columns) |
 | `POST /v1/wake {mac}` · `GET/POST/DELETE /v1/wake/targets` | Wake-on-LAN sent by an awake host |
-| `GET/POST /v1/settings` | host ids, relay status, keep-awake |
+| `GET/POST /v1/settings` | host ids, keep-awake |
 | `GET /v1/usage` | token usage estimate from local transcripts |
 | `GET /v1/agents/{id}/activity` · `/subagents/{file}` | subagents and background shells |
 
@@ -204,18 +189,8 @@ that has **no tunnel open**; a connected phone raises a local notification itsel
 generic ("claude wants to run Bash · fedora") unless `push_detail` is on in `/v1/settings`, since
 Expo, Google and Apple carry it. `CONN_PUSH_URL` points connd at another Expo-compatible endpoint.
 
-## Preview through the relay
-
-Not end-to-end encrypted; the app asks before using it. `POST /v1/forwards {port, via:"relay"}`
-returns `https://<relay>/p/<host-id>-<token>/`. The relay sets a cookie and redirects to `/`
-(or uses `<host-id>-<token>.<preview-domain>` with `conn-relay --preview-domain`). For each HTTP
-connection the relay sends the host `{"t":"preview","ch","tok"}` on the control link; the host
-opens `/v1/host/<id>/ch/<ch>`, checks the token (unknown → close 4404 → "link expired") and pipes
-the channel to `127.0.0.1:<port>`. HTTP/1.1 runs over it, upgrades (HMR websockets) included; the
-relay rewrites `Host`/`Origin` to `localhost`. Tokens expire after an hour unused.
-
 ## Running connd
 
-`connd service install [--relay wss://…]` starts it at login: a systemd user unit (with linger) on
+`connd service install` starts it at login: a systemd user unit (with linger) on
 Linux, a LaunchAgent on macOS, a logon scheduled task on Windows. `connd service uninstall` undoes
 it. Release archives and `install.sh` / `install.ps1` come from `.github/workflows/servers.yml`.
