@@ -72,10 +72,16 @@ pub fn lan_ip() -> Option<IpAddr> {
 
 /// Every address this machine has on a network interface that another device could reach: IPv4 and
 /// IPv6, without loopback or link-local. Tailscale addresses are included too (see `tailnet_ips`).
+/// Interfaces that are down, and container bridges (Docker, Podman, libvirt), are left out: no phone
+/// reaches them, and the app dials every address it is given.
 pub fn interface_ips() -> Vec<IpAddr> {
+    use nix::net::if_::InterfaceFlags;
     let mut out: Vec<IpAddr> = Vec::new();
     let Ok(addrs) = nix::ifaddrs::getifaddrs() else { return out };
     for a in addrs {
+        if !a.flags.contains(InterfaceFlags::IFF_UP) || !a.flags.contains(InterfaceFlags::IFF_RUNNING) || is_container_bridge(&a.interface_name) {
+            continue;
+        }
         let Some(storage) = a.address else { continue };
         let ip = if let Some(sin) = storage.as_sockaddr_in() {
             IpAddr::V4(sin.ip())
@@ -93,6 +99,11 @@ pub fn interface_ips() -> Vec<IpAddr> {
         }
     }
     out
+}
+
+/// Bridges that container and VM runtimes create for their guests.
+fn is_container_bridge(name: &str) -> bool {
+    ["docker", "br-", "veth", "virbr", "podman", "cni", "lxcbr", "lxdbr"].iter().any(|p| name.starts_with(p))
 }
 
 /// This machine's Tailscale addresses (IPv4 in 100.64.0.0/10, IPv6 in fd7a:115c:a1e0::/48), from the
