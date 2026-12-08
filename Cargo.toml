@@ -13,7 +13,6 @@ dirs = "7.0.0"
 futures-util = "0.3.34"
 hkdf = "0.13.0"
 ml-kem = { version = "0.3.4", features = ["getrandom"] }
-nix = { version = "0.28", default-features = false, features = ["term", "net"] }
 portable-pty = "0.9.0"
 qrcode = { version = "0.15.0", default-features = false }
 quinn = "0.11"
@@ -35,3 +34,6 @@ tracing-subscriber = "0.3.23"
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 vt100 = "0.18.1"
 x25519-dalek = { version = "3.0.0", features = ["static_secrets", "getrandom"] }
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.28", default-features = false, features = ["term", "net"] }

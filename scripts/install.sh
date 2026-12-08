@@ -2,12 +2,12 @@
 # Install connd from the latest GitHub release, start connd at login, print a
 # pairing code. Linux and macOS, x86_64 and arm64. No root needed.
 #
-#   curl -fsSL https://github.com/OWNER/REPO/releases/latest/download/install.sh | sh
+#   curl -fsSL https://github.com/peymil/conn-daemon/releases/latest/download/install.sh | sh
 #   … | sh -s -- --no-service                          just install the binaries
 #   … | sh -s -- --version v0.2.0                      a specific release
 set -eu
 
-REPO="${CONN_REPO:-__CONN_REPO__}"
+REPO="${CONN_REPO:-peymil/conn-daemon}"
 VERSION=latest
 SERVICE=1
 BIN_DIR="${CONN_BIN_DIR:-$HOME/.local/bin}"
@@ -20,10 +20,6 @@ while [ $# -gt 0 ]; do
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
-
-case "$REPO" in
-  __CONN_REPO__|"") echo "Set CONN_REPO=owner/repo (this script wasn't stamped by a release)." >&2; exit 1 ;;
-esac
 
 case "$(uname -s)" in
   Linux) os=linux ;;

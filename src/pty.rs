@@ -145,6 +145,12 @@ impl PtySession {
     /// not: the program turns ECHO off but keeps canonical line mode (ICANON) on. Line editors such as
     /// readline also turn ECHO off, but they run with ICANON off and echo the input themselves, so the
     /// prediction is confirmed by their output. Reported as `echo` in the io stream.
+    #[cfg(not(unix))]
+    pub fn echo_on(&self) -> bool {
+        true
+    }
+
+    #[cfg(unix)]
     pub fn echo_on(&self) -> bool {
         use nix::sys::termios::LocalFlags;
         self.master

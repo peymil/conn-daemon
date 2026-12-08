@@ -24,9 +24,9 @@ pub fn router() -> Router<AppState> {
         .route("/v1/accounts/{name}", delete(remove_account))
 }
 
-/// The GitHub repo releases come from, set at build time by CI (`CONN_REPO=owner/repo`).
+/// The GitHub repo releases come from: `CONN_REPO=owner/repo` at build time, else the upstream repo.
 pub fn install_command() -> Option<String> {
-    let repo = option_env!("CONN_REPO")?;
+    let repo = option_env!("CONN_REPO").unwrap_or("peymil/conn-daemon");
     Some(format!("curl -fsSL https://github.com/{repo}/releases/latest/download/install.sh | sh -s --"))
 }
 

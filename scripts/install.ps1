@@ -1,14 +1,13 @@
 # Install connd on Windows from the latest GitHub release, start connd at logon,
 # print a pairing code. No admin rights needed.
 #
-#   irm https://github.com/OWNER/REPO/releases/latest/download/install.ps1 | iex
+#   irm https://github.com/peymil/conn-daemon/releases/latest/download/install.ps1 | iex
 param(
   [string]$Version = "latest",
   [switch]$NoService
 )
 $ErrorActionPreference = "Stop"
-$Repo = if ($env:CONN_REPO) { $env:CONN_REPO } else { "__CONN_REPO__" }
-if ($Repo -eq "__CONN_REPO__") { throw "Set `$env:CONN_REPO = 'owner/repo' (this script wasn't stamped by a release)." }
+$Repo = if ($env:CONN_REPO) { $env:CONN_REPO } else { "peymil/conn-daemon" }
 
 $arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "aarch64" } else { "x86_64" }
 if ($arch -ne "x86_64") { Write-Host "No native ARM64 build yet; using x86_64 (runs under emulation)."; $arch = "x86_64" }

@@ -106,9 +106,9 @@ jobs:
           merge-multiple: true
       - name: Install scripts and checksums
         run: |
-          # Stamp the repo into the installers so `curl … | sh` needs no arguments.
-          sed "s#__CONN_REPO__#${{ github.repository }}#" scripts/install.sh > dist/install.sh
-          sed "s#__CONN_REPO__#${{ github.repository }}#" scripts/install.ps1 > dist/install.ps1
+          # Stamp the repo into the installers (a fork's releases install from the fork).
+          sed "s#peymil/conn-daemon#${{ github.repository }}#" scripts/install.sh > dist/install.sh
+          sed "s#peymil/conn-daemon#${{ github.repository }}#" scripts/install.ps1 > dist/install.ps1
           cd dist
           sha256sum conn-* > SHA256SUMS
           cat SHA256SUMS

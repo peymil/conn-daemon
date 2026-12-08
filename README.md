@@ -34,8 +34,8 @@ has (LAN and Tailscale), and the phone tries all of them.
 Already paired with one machine? The app's **SSH** screen can install connd on another server
 through it.
 
-While the repo is private, release downloads need authentication, so the one-liners above only
-work once it's public (or with `CONN_DOWNLOAD_BASE` pointing at a mirror).
+Options: `… | sh -s -- --no-service` installs only the binary, `--version v0.1.0` pins a release.
+On Windows, `& ([scriptblock]::Create((irm <url>))) -NoService` does the same.
 
 ## Push notifications
 

@@ -92,6 +92,12 @@ pub fn lan_ip() -> Option<IpAddr> {
 /// IPv6, without loopback or link-local. Tailscale addresses are included too (see `tailnet_ips`).
 /// Interfaces that are down, and container bridges (Docker, Podman, libvirt), are left out: no phone
 /// reaches them, and the app dials every address it is given.
+#[cfg(not(unix))]
+pub fn interface_ips() -> Vec<IpAddr> {
+    lan_ip().into_iter().collect()
+}
+
+#[cfg(unix)]
 pub fn interface_ips() -> Vec<IpAddr> {
     use nix::net::if_::InterfaceFlags;
     let mut out: Vec<IpAddr> = Vec::new();
@@ -120,6 +126,7 @@ pub fn interface_ips() -> Vec<IpAddr> {
 }
 
 /// Bridges that container and VM runtimes create for their guests.
+#[cfg(unix)]
 fn is_container_bridge(name: &str) -> bool {
     ["docker", "br-", "veth", "virbr", "podman", "cni", "lxcbr", "lxdbr"].iter().any(|p| name.starts_with(p))
 }
