@@ -173,6 +173,7 @@ mod tests {
 
     /// A reattaching client replays `snapshot()` into a fresh terminal; it must end up with the same screen.
     #[test]
+    #[cfg(unix)] // spawns `sh`
     fn snapshot_rebuilds_the_live_screen() {
         let spec = SpawnSpec {
             kind: "test".into(),
