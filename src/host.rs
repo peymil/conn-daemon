@@ -28,6 +28,9 @@ pub struct HostInfo {
 
 pub const PROTOCOL: u32 = 2;
 
+/// Memory goes out in GiB, like `free -h`, htop and system monitors; 1e9 made a 47 GiB machine read "50 GB".
+const GIB: f32 = (1u64 << 30) as f32;
+
 /// Bump an entry's version when its API changes shape; add new ones as they ship.
 pub const CAPABILITIES: &[&str] = &[
     "sessions@1", "approvals@1", "questions@1", "forwards@1", "git@1", "worktrees@1",
@@ -52,8 +55,8 @@ impl HostInfo {
             .to_string(),
             cpu_brand: sys.as_ref().and_then(|s| s.cpus().first().map(|c| c.brand().trim().to_string())).unwrap_or_default(),
             cpu_percent: 0.0,
-            mem_used_gb: sys.as_ref().map(|s| s.used_memory() as f32 / 1e9).unwrap_or(0.0),
-            mem_total_gb: sys.as_ref().map(|s| s.total_memory() as f32 / 1e9).unwrap_or(0.0),
+            mem_used_gb: sys.as_ref().map(|s| s.used_memory() as f32 / GIB).unwrap_or(0.0),
+            mem_total_gb: installed_memory().or(sys.as_ref().map(|s| s.total_memory())).map(|b| b as f32 / GIB).unwrap_or(0.0),
             lan_ip: lan_ip().map(|ip| ip.to_string()),
             connd_version: env!("CARGO_PKG_VERSION").into(),
             agents: ["claude", "codex", "opencode"].iter().map(|n| AgentCli { name: n.to_string(), ..Default::default() }).collect(),
@@ -61,6 +64,18 @@ impl HostInfo {
             capabilities: CAPABILITIES.iter().map(|s| s.to_string()).collect(),
         }
     }
+}
+
+/// RAM as installed, not the kernel's MemTotal, which leaves out what firmware and the kernel reserve
+/// (a 48 GiB machine reports ~46.9). Linux lists physical memory as fixed-size blocks; count the online ones.
+fn installed_memory() -> Option<u64> {
+    let dir = std::path::Path::new("/sys/devices/system/memory");
+    let block = u64::from_str_radix(std::fs::read_to_string(dir.join("block_size_bytes")).ok()?.trim(), 16).ok()?;
+    let online = std::fs::read_dir(dir).ok()?.flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("memory"))
+        .filter(|e| std::fs::read_to_string(e.path().join("online")).map(|v| v.trim() == "1").unwrap_or(false))
+        .count() as u64;
+    (online > 0).then(|| block * online)
 }
 
 /// The address other LAN devices would reach us on. No packet is sent.
@@ -185,7 +200,7 @@ pub fn spawn_monitor(state: crate::state::AppState) {
             sys.refresh_cpu_usage();
             let mut h = state.host.lock().unwrap();
             h.cpu_percent = sys.global_cpu_usage();
-            h.mem_used_gb = sys.used_memory() as f32 / 1e9;
+            h.mem_used_gb = sys.used_memory() as f32 / GIB;
             h.lan_ip = lan_ip().map(|ip| ip.to_string());
         }
     });
