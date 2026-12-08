@@ -135,7 +135,8 @@ pub fn check(state: &AppState, agent_id: &str) {
             .unwrap()
             .agents
             .iter()
-            .filter(|a| a.installed && a.name != "claude")
+            // Only CLIs the handover below knows how to start.
+            .filter(|a| a.installed && matches!(a.name.as_str(), "codex" | "opencode"))
             .map(|a| a.name.clone())
             .collect();
         tracing::info!("agent {aid} hit its {} limit", limit.kind);

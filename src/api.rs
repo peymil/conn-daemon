@@ -351,7 +351,7 @@ async fn events_loop(state: AppState, socket: WebSocket) {
 
 #[derive(Deserialize, Default)]
 pub(crate) struct CreateSession {
-    /// "shell", "claude", "codex" or "opencode"
+    /// "shell", "ssh", or an agent: "claude", "codex", "opencode", "pi" or "agy"
     pub kind: String,
     pub cwd: Option<String>,
     pub prompt: Option<String>,
@@ -459,6 +459,18 @@ pub(crate) async fn spawn_session(state: &AppState, req: CreateSession) -> ApiRe
             let (p, a) = crate::platform::command_for("opencode", args);
             (p, a, "opencode".to_string())
         }
+        // No hooks or session API: an interactive TUI with the first message, tracked from the PTY.
+        "pi" | "agy" => {
+            let mut args = vec![];
+            if let Some(p) = req.prompt.as_ref().filter(|p| !p.trim().is_empty()) {
+                if req.kind == "agy" {
+                    args.push("--prompt-interactive".to_string());
+                }
+                args.push(p.clone());
+            }
+            let (p, a) = crate::platform::command_for(&req.kind, args);
+            (p, a, req.kind.clone())
+        }
         "ssh" => {
             let target = req.target.clone().unwrap_or_default();
             if !crate::remote::valid_target(&target) {
@@ -517,7 +529,7 @@ pub(crate) async fn spawn_session(state: &AppState, req: CreateSession) -> ApiRe
             crate::history::note_id(&req.kind, r);
         }
     }
-    if matches!(req.kind.as_str(), "codex" | "opencode") {
+    if matches!(req.kind.as_str(), "codex" | "opencode" | "pi" | "agy") {
         // No hooks for these CLIs: track them from PTY activity (Tier A terminal, Tier B status).
         crate::features::track_cli_agent(state, &session, &cwd);
     }

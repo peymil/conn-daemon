@@ -28,6 +28,9 @@ pub struct HostInfo {
 
 pub const PROTOCOL: u32 = 2;
 
+/// Agent CLIs whose install state and version the phone shows under Installations.
+pub const AGENT_CLIS: [&str; 5] = ["claude", "codex", "opencode", "pi", "agy"];
+
 /// Memory goes out in GiB, like `free -h`, htop and system monitors; 1e9 made a 47 GiB machine read "50 GB".
 const GIB: f32 = (1u64 << 30) as f32;
 
@@ -59,7 +62,7 @@ impl HostInfo {
             mem_total_gb: installed_memory().or(sys.as_ref().map(|s| s.total_memory())).map(|b| b as f32 / GIB).unwrap_or(0.0),
             lan_ip: lan_ip().map(|ip| ip.to_string()),
             connd_version: env!("CARGO_PKG_VERSION").into(),
-            agents: ["claude", "codex", "opencode"].iter().map(|n| AgentCli { name: n.to_string(), ..Default::default() }).collect(),
+            agents: AGENT_CLIS.iter().map(|n| AgentCli { name: n.to_string(), ..Default::default() }).collect(),
             protocol: PROTOCOL,
             capabilities: CAPABILITIES.iter().map(|s| s.to_string()).collect(),
         }
@@ -177,7 +180,7 @@ mod tests {
 pub fn spawn_monitor(state: crate::state::AppState) {
     tokio::spawn(async move {
         let mut agents = Vec::new();
-        for name in ["claude", "codex", "opencode"] {
+        for name in AGENT_CLIS {
             let (prog, args) = crate::platform::command_for(name, vec!["--version".into()]);
             let out = tokio::process::Command::new(prog).args(args).output().await;
             let (installed, version) = match out {

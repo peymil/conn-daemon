@@ -906,9 +906,9 @@ async fn subagent_transcript(State(state): State<AppState>, Path((id, file)): Pa
     Ok(Json(json!({ "events": events })))
 }
 
-/* ---------------- hook-less CLI agents (Codex, OpenCode) ---------------- */
+/* ---------------- hook-less CLI agents (Codex, OpenCode, Pi, agy) ---------------- */
 
-/// Codex and OpenCode run in a connd PTY like Claude, but without hooks: status comes from
+/// Codex, OpenCode, Pi and agy run in a connd PTY like Claude, but without hooks: status comes from
 /// terminal activity (output in the last few seconds = working), prompts are typed into the PTY.
 pub fn track_cli_agent(state: &AppState, session: &Arc<PtySession>, cwd: &str) {
     let info = session.info();
