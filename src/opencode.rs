@@ -1,6 +1,6 @@
 //! OpenCode adapter (Tier A). The OpenCode TUI runs an HTTP server; connd starts it on a port it
-//! picks (`opencode --port N`), then follows `/event` (SSE) for status, permission prompts and
-//! questions, answers them through `/permission/{id}/reply` and `/question/{id}/reply`, and serves
+//! picks (`opencode --port N`), then follows `/event` (SSE) for status and questions, answers
+//! questions through `/question/{id}/reply` (permission prompts stay in the TUI), and serves
 //! the chat view from `/session/{id}/message`. The user still has the real TUI in the terminal;
 //! answering there resolves the phone card as "answered elsewhere".
 
@@ -84,6 +84,7 @@ fn on_event(st: &AppState, agent_id: &str, cwd: &str, base: &str, waiting: &Wait
     let sid = props["sessionID"].as_str().unwrap_or("");
     let ty = ev["type"].as_str().unwrap_or("");
     if !sid.is_empty() && matches!(ty, "session.status" | "message.updated" | "message.part.updated") {
+        crate::history::note_id("opencode", sid);
         // Follow the session that is actually doing something.
         let path = format!("opencode://{}/{sid}", base.trim_start_matches("http://"));
         let current = st.inner.lock().unwrap().agents.get(agent_id).and_then(|a| a.transcript_path.clone());
@@ -113,7 +114,7 @@ fn on_event(st: &AppState, agent_id: &str, cwd: &str, base: &str, waiting: &Wait
             if part["type"] == "tool" && part["state"]["status"] == "running" {
                 let tool = tool_name(part["tool"].as_str().unwrap_or(""));
                 let input = &part["state"]["input"];
-                let summary = part["state"]["title"].as_str().map(str::to_string).unwrap_or_else(|| crate::risk::summarize(&tool, input));
+                let summary = part["state"]["title"].as_str().map(str::to_string).unwrap_or_else(|| crate::summary::summarize(&tool, input));
                 st.update_agent(agent_id, |a| {
                     // A pending approval says more than "running"; keep it until answered.
                     if a.status != AgentStatus::Waiting {
@@ -122,9 +123,20 @@ fn on_event(st: &AppState, agent_id: &str, cwd: &str, base: &str, waiting: &Wait
                 });
             }
         }
-        "permission.asked" => permission(st, agent_id, cwd, base, waiting, props.clone()),
+        // Permissions stay with OpenCode: its own config decides and its TUI asks. The phone only
+        // shows that the agent is waiting there.
+        "permission.asked" => st.update_agent(agent_id, |a| {
+            a.status = AgentStatus::Waiting;
+            a.detail = "asking for permission in the terminal".into();
+        }),
+        "permission.replied" => st.update_agent(agent_id, |a| {
+            if a.status == AgentStatus::Waiting {
+                a.status = AgentStatus::Working;
+                a.detail = "working".into();
+            }
+        }),
         "question.asked" => question(st, agent_id, cwd, base, waiting, props.clone()),
-        "permission.replied" | "question.replied" | "question.rejected" => {
+        "question.replied" | "question.rejected" => {
             if let Some(our) = props["requestID"].as_str().and_then(|r| waiting.lock().unwrap().remove(r)) {
                 // Answered in the TUI (or by us, in which case pending is already gone).
                 if st.inner.lock().unwrap().pending.remove(&our).is_some() {
@@ -145,7 +157,7 @@ fn idle(st: &AppState, agent_id: &str) {
     });
 }
 
-/// OpenCode tool / permission names → the names the phone (and risk.rs) know.
+/// OpenCode tool names → the names the phone (and summary.rs) know.
 fn tool_name(t: &str) -> String {
     match t {
         "bash" => "Bash".into(),
@@ -176,65 +188,6 @@ fn raise(st: &AppState, approval: ApprovalInfo) -> tokio::sync::oneshot::Receive
     rx
 }
 
-fn permission(st: &AppState, agent_id: &str, cwd: &str, base: &str, waiting: &Waiting, p: Value) {
-    let Some(req_id) = p["id"].as_str().map(str::to_string) else { return };
-    let tool = tool_name(p["permission"].as_str().unwrap_or(""));
-    let patterns: Vec<String> = p["patterns"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
-    let mut input = if p["metadata"].is_object() { p["metadata"].clone() } else { json!({}) };
-    let first = patterns.first().cloned().unwrap_or_default();
-    match tool.as_str() {
-        "Bash" if input.get("command").is_none() => input["command"] = json!(patterns.join(" ")),
-        "Edit" | "Write" | "Read" if input.get("file_path").is_none() => input["file_path"] = json!(input.get("filepath").cloned().unwrap_or(json!(first))),
-        "WebFetch" if input.get("url").is_none() => input["url"] = json!(first),
-        _ => {}
-    }
-    input["patterns"] = json!(patterns);
-    let summary = Some(crate::risk::summarize(&tool, &input)).filter(|s| !s.is_empty()).unwrap_or_else(|| patterns.join(" "));
-    let id = uuid::Uuid::new_v4().simple().to_string();
-    let approval = ApprovalInfo {
-        id: id.clone(),
-        agent_id: agent_id.to_string(),
-        agent_kind: "opencode".into(),
-        cwd: cwd.to_string(),
-        branch: None,
-        tool_name: tool.clone(),
-        risk: crate::risk::classify(&tool, &input),
-        tool_input: input,
-        summary,
-        description: None,
-        status: ApprovalStatus::Pending,
-        created_at: now_ms(),
-        resolved_at: None,
-        resolved_by: None,
-        can_always: p["always"].as_array().is_some_and(|a| !a.is_empty()),
-    };
-    waiting.lock().unwrap().insert(req_id.clone(), id);
-    st.update_agent(agent_id, |a| {
-        a.status = AgentStatus::Waiting;
-        a.detail = format!("needs approval · {tool}");
-    });
-    let rx = raise(st, approval);
-    let (base, st, agent_id) = (base.to_string(), st.clone(), agent_id.to_string());
-    tokio::spawn(async move {
-        let Ok(d) = rx.await else { return };
-        let body = match d {
-            Decision::Allow { always: true, .. } => json!({ "reply": "always" }),
-            Decision::Allow { .. } => json!({ "reply": "once" }),
-            Decision::Deny { message } => match message {
-                Some(m) => json!({ "reply": "reject", "message": m }),
-                None => json!({ "reply": "reject" }),
-            },
-        };
-        if let Err(e) = http().post(format!("{base}/permission/{req_id}/reply")).json(&body).timeout(Duration::from_secs(10)).send().await {
-            tracing::warn!("opencode permission reply failed: {e}");
-        }
-        st.update_agent(&agent_id, |a| {
-            a.status = AgentStatus::Working;
-            a.detail = "working".into();
-        });
-    });
-}
-
 fn question(st: &AppState, agent_id: &str, cwd: &str, base: &str, waiting: &Waiting, p: Value) {
     let Some(req_id) = p["id"].as_str().map(str::to_string) else { return };
     let qs: Vec<Value> = p["questions"].as_array().cloned().unwrap_or_default();
@@ -254,12 +207,10 @@ fn question(st: &AppState, agent_id: &str, cwd: &str, base: &str, waiting: &Wait
         tool_input: json!({ "questions": questions }),
         summary: qs.first().and_then(|q| q["question"].as_str()).unwrap_or("Question").to_string(),
         description: None,
-        risk: crate::state::Risk::ReadOnly,
         status: ApprovalStatus::Pending,
         created_at: now_ms(),
         resolved_at: None,
         resolved_by: None,
-        can_always: false,
     };
     waiting.lock().unwrap().insert(req_id.clone(), id);
     st.update_agent(agent_id, |a| {
@@ -327,7 +278,7 @@ pub fn parse_messages(msgs: &Value, sent: &mut HashSet<String>) -> Vec<ChatEvent
                     }
                     let name = tool_name(part["tool"].as_str().unwrap_or(""));
                     if sent.insert(format!("u{pid}")) {
-                        let summary = state["title"].as_str().map(str::to_string).unwrap_or_else(|| crate::risk::summarize(&name, &state["input"]));
+                        let summary = state["title"].as_str().map(str::to_string).unwrap_or_else(|| crate::summary::summarize(&name, &state["input"]));
                         out.push(ChatEvent::ToolUse { id: pid.clone(), name, summary, ts: None });
                     }
                     if matches!(status, "completed" | "error") && sent.insert(format!("r{pid}")) {

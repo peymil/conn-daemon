@@ -146,24 +146,27 @@ rust-analyzer, typescript-language-server (or the project's own `tsc --lsp` on T
 pyright/pylsp, gopls, clangd. Servers that pull diagnostics (`textDocument/diagnostic`) are asked
 directly; others are waited on for `publishDiagnostics`.
 
-## Approvals beyond tool calls
+## Approvals (questions, plans, limits)
 
-All of these arrive as `approval` events and are answered with `POST /v1/approvals/{id}/answer`:
+Tool permissions are not Conn's: each agent's own settings decide, and its prompts are answered in
+its terminal. connd only marks the agent `waiting` ("asking for permission in the terminal") from
+Claude's `permission_prompt` notification or OpenCode's `permission.asked`.
+
+What does reach the phone arrives as `approval` events, answered with `POST /v1/approvals/{id}/answer`:
 
 | `tool_name` | Source | Answer |
 |---|---|---|
-| any tool | Claude Code `PermissionRequest` hook, OpenCode `permission.asked` | `allow` / `always` / `deny` |
 | `AskUserQuestion` | Claude Code, OpenCode `question.asked` | `answer` with `{answers:{question: "label, label"}}` |
 | `ExitPlanMode` | Claude Code | `allow`, or `deny` with a message |
-| `TrustFolder` | Claude Code's folder-trust screen, read from the PTY | `allow` types the keys for "Yes", `deny` for "No" |
 | `RateLimit` | `Stop`/`StopFailure` hook + transcript `apiError: usage_limit_reached` | `answer` with `{choice: "opencode"|"codex"|"remind"|"wait"}`; an agent choice starts a session there with a handoff prompt |
 
 ## Agents
 
 - **Claude Code**: per-session `--settings` hooks (never `~/.claude/settings.json` unless the user runs
-  `connd install-hooks`), transcript tail for chat.
-- **OpenCode**: started as `opencode --port N`; connd follows the TUI's `/event` stream for status,
-  permissions and questions, and reads `/session/{id}/message` for chat
+  `connd install-hooks`), transcript tail for chat. `PermissionRequest` is hooked only for
+  `AskUserQuestion|ExitPlanMode`.
+- **OpenCode**: started as `opencode --port N`; connd follows the TUI's `/event` stream for status
+  and questions (permission prompts stay in the TUI), and reads `/session/{id}/message` for chat
   (`transcript_path = opencode://127.0.0.1:N/<session>`).
 - **Codex**: terminal only, status from PTY activity. Not verified here (Codex wasn't installed).
 
@@ -176,9 +179,23 @@ then `GET /v1/state`, `POST /v1/sessions '{…}'`, `keys <session> '\D\r'`. Its 
 ## Sessions
 
 `POST /v1/sessions {kind, cwd?, prompt?, …}`. Kinds: `shell` (with `prompt`: run it visibly, then
-stay in the shell; PowerShell on Windows), `claude` (`permission_mode`, `account`), `codex`,
+stay in the shell; PowerShell on Windows), `claude` (`account`), `codex`,
 `opencode`, and `ssh` (`target` = `user@host` or an alias, `install:true` runs the connd installer
 there). SSH uses the host's own `ssh`, keys and known_hosts; the phone has no SSH stack.
+
+`resume: <id>` on an agent kind reopens a past session: `claude --resume`, `codex resume`,
+`opencode --session`.
+
+## History (`history@1`)
+
+`GET /v1/history?scope=all|conn&limit=30` lists past agent sessions on the host, newest first:
+`{kind, id, cwd, title, updated_at, account, conn, session_id}`. Each harness gets its own reader
+(`src/history.rs`): Claude Code transcripts under each account's `projects/`, Codex
+`sessions/**/rollout-*.jsonl`, and `opencode session list --format json`. `conn` means started from a
+connd PTY. connd records Claude ids from hooks and OpenCode ids from the bridge in
+`~/.config/conn/launched.json`. Codex reports no id, so a Codex session counts as Conn's when its
+UUIDv7 start time falls within 2 min of a Codex launch in the same folder. `session_id` is set while it
+runs in a connd terminal. Sessions from before this ledger existed show as not Conn's.
 
 ## Push
 

@@ -4,7 +4,7 @@
 //! set itself a reminder). Credentials never leave the host; there is no account switching here.
 
 use crate::config::now_ms;
-use crate::state::{AgentStatus, ApprovalInfo, ApprovalStatus, AppState, Decision, Event, Pending, Risk};
+use crate::state::{AgentStatus, ApprovalInfo, ApprovalStatus, AppState, Decision, Event, Pending};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
@@ -154,12 +154,10 @@ pub fn check(state: &AppState, agent_id: &str) {
             tool_input: json!({ "resets_at": limit.resets_at, "limit": limit.kind, "line": limit.line, "alternatives": alternatives }),
             summary: limit.line.clone(),
             description: Some("Claude Code stopped at its usage limit. Hand the task to another agent on this host, or wait for the reset.".into()),
-            risk: Risk::ReadOnly,
             status: ApprovalStatus::Pending,
             created_at: now_ms(),
             resolved_at: None,
             resolved_by: None,
-            can_always: false,
         };
         let (tx, rx) = tokio::sync::oneshot::channel();
         {

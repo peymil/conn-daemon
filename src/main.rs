@@ -6,6 +6,7 @@ mod claude;
 mod config;
 mod quic;
 mod features;
+mod history;
 mod host;
 mod lsp;
 mod opencode;
@@ -15,7 +16,7 @@ mod remote;
 mod ht1;
 mod pty;
 mod ratelimit;
-mod risk;
+mod summary;
 mod state;
 mod tunnel;
 

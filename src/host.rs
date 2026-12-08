@@ -30,8 +30,8 @@ pub const PROTOCOL: u32 = 2;
 
 /// Bump an entry's version when its API changes shape; add new ones as they ship.
 pub const CAPABILITIES: &[&str] = &[
-    "sessions@1", "approvals@1", "questions@1", "trust_prompt@1", "forwards@1", "git@1", "worktrees@1",
-    "files@1", "files.watch@1", "files.search@1", "lsp@1", "wake@1", "keep_awake@1", "usage@1", "activity@1", "cli_agents@1", "push@1", "ssh@1", "accounts@1",
+    "sessions@1", "approvals@1", "questions@1", "forwards@1", "git@1", "worktrees@1",
+    "files@1", "files.watch@1", "files.search@1", "lsp@1", "wake@1", "keep_awake@1", "usage@1", "activity@1", "cli_agents@1", "push@1", "ssh@1", "accounts@1", "history@1",
 ];
 
 impl HostInfo {

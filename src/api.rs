@@ -52,6 +52,7 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::lsp::router().layer(middleware::from_fn_with_state(state.clone(), auth)))
         .merge(crate::push::router().layer(middleware::from_fn_with_state(state.clone(), auth)))
         .merge(crate::remote::router().layer(middleware::from_fn_with_state(state.clone(), auth)))
+        .merge(crate::history::router().layer(middleware::from_fn_with_state(state.clone(), auth)))
         .route("/v1/pair", post(pair))
         .route("/v1/hello", get(hello))
         .route("/v1/tunnel", get(tunnel_ws))
@@ -354,8 +355,6 @@ pub(crate) struct CreateSession {
     pub kind: String,
     pub cwd: Option<String>,
     pub prompt: Option<String>,
-    /// Claude permission mode for this session ("default", "acceptEdits", "plan", "auto"…). None = the user's own setting.
-    pub permission_mode: Option<String>,
     pub cols: Option<u16>,
     pub rows: Option<u16>,
     /// Run in a fresh git worktree on a new branch, so parallel agents don't collide (S9).
@@ -369,6 +368,8 @@ pub(crate) struct CreateSession {
     pub install: bool,
     /// kind "claude": a named extra account (CLAUDE_CONFIG_DIR); None = the default login.
     pub account: Option<String>,
+    /// Agent kinds: reopen this past session (the harness's own id, from /v1/history) instead of a new one.
+    pub resume: Option<String>,
 }
 
 pub(crate) fn expand_home(p: &str) -> String {
@@ -403,6 +404,13 @@ pub(crate) async fn spawn_session(state: &AppState, req: CreateSession) -> ApiRe
     // OpenCode's TUI serves its own API; give it a known port so connd can bridge it.
     let oc_port = if req.kind == "opencode" { crate::opencode::free_port() } else { None };
     let mut env = HashMap::new();
+    let resume = req.resume.clone().filter(|r| !r.is_empty());
+    if let Some(r) = &resume {
+        // It becomes a CLI argument: ids are UUIDs or `ses_…`, never flags.
+        if !matches!(req.kind.as_str(), "claude" | "codex" | "opencode") || r.starts_with('-') || !r.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            return Err(err(StatusCode::BAD_REQUEST, "bad resume id"));
+        }
+    }
     let (program, args, title) = match req.kind.as_str() {
         // With a prompt: a visible one-off command (e.g. "claude update"), then the interactive shell.
         "shell" => crate::platform::shell(req.prompt.as_deref().filter(|p| !p.trim().is_empty())),
@@ -414,9 +422,8 @@ pub(crate) async fn spawn_session(state: &AppState, req: CreateSession) -> ApiRe
             if let Some(dir) = crate::remote::account_dir(state, &account)? {
                 env.insert("CLAUDE_CONFIG_DIR".to_string(), dir);
             }
-            if let Some(mode) = req.permission_mode.as_ref().filter(|m| m.chars().all(|c| c.is_ascii_alphabetic())) {
-                args.push("--permission-mode".into());
-                args.push(mode.clone());
+            if let Some(r) = &resume {
+                args.extend(["--resume".to_string(), r.clone()]);
             }
             if let Some(p) = req.prompt.as_ref().filter(|p| !p.trim().is_empty()) {
                 args.push(p.clone());
@@ -426,7 +433,10 @@ pub(crate) async fn spawn_session(state: &AppState, req: CreateSession) -> ApiRe
             (p, a, title)
         }
         "codex" => {
-            let mut args = vec![];
+            let mut args = match &resume {
+                Some(r) => vec!["resume".to_string(), r.clone()],
+                None => vec![],
+            };
             if let Some(p) = req.prompt.as_ref().filter(|p| !p.trim().is_empty()) {
                 args.push(p.clone());
             }
@@ -438,6 +448,9 @@ pub(crate) async fn spawn_session(state: &AppState, req: CreateSession) -> ApiRe
             if let Some(p) = oc_port {
                 args.push("--port".to_string());
                 args.push(p.to_string());
+            }
+            if let Some(r) = &resume {
+                args.extend(["--session".to_string(), r.clone()]);
             }
             if let Some(p) = req.prompt.as_ref().filter(|p| !p.trim().is_empty()) {
                 args.push("--prompt".to_string());
@@ -498,8 +511,11 @@ pub(crate) async fn spawn_session(state: &AppState, req: CreateSession) -> ApiRe
         info.cwd = short_cwd;
     }
     state.inner.lock().unwrap().sessions.insert(id.clone(), session.clone());
-    if req.kind == "claude" {
-        crate::features::watch_trust_prompt(state, &session, &cwd);
+    if matches!(req.kind.as_str(), "claude" | "codex" | "opencode") {
+        crate::history::note_launch(&req.kind, &cwd);
+        if let Some(r) = &resume {
+            crate::history::note_id(&req.kind, r);
+        }
     }
     if matches!(req.kind.as_str(), "codex" | "opencode") {
         // No hooks for these CLIs: track them from PTY activity (Tier A terminal, Tier B status).
@@ -729,7 +745,7 @@ async fn transcript_ws(State(state): State<AppState>, Path(id): Path<String>, ws
 
 #[derive(Deserialize)]
 struct AnswerReq {
-    /// "allow" | "always" | "deny" | "answer"
+    /// "allow" | "deny" | "answer"
     decision: String,
     message: Option<String>,
     /// For AskUserQuestion: question text → chosen label(s), comma-separated for multi-select.
@@ -738,8 +754,7 @@ struct AnswerReq {
 
 async fn answer_approval(State(state): State<AppState>, Extension(me): Extension<Device>, Path(id): Path<String>, Json(req): Json<AnswerReq>) -> ApiResult<Json<Value>> {
     let (decision, status) = match req.decision.as_str() {
-        "allow" => (Decision::Allow { always: false, updated_input: None }, ApprovalStatus::Approved),
-        "always" => (Decision::Allow { always: true, updated_input: None }, ApprovalStatus::Approved),
+        "allow" => (Decision::Allow { updated_input: None }, ApprovalStatus::Approved),
         "answer" => {
             let Some(answers) = req.answers.clone().filter(|a| a.is_object()) else {
                 return Err(err(StatusCode::BAD_REQUEST, "answers must be an object"));
@@ -749,10 +764,10 @@ async fn answer_approval(State(state): State<AppState>, Extension(me): Extension
                 input = json!({});
             }
             input["answers"] = answers;
-            (Decision::Allow { always: false, updated_input: Some(input) }, ApprovalStatus::Approved)
+            (Decision::Allow { updated_input: Some(input) }, ApprovalStatus::Approved)
         }
         "deny" => (Decision::Deny { message: req.message.clone() }, ApprovalStatus::Denied),
-        _ => return Err(err(StatusCode::BAD_REQUEST, "decision must be allow, always, deny or answer")),
+        _ => return Err(err(StatusCode::BAD_REQUEST, "decision must be allow, deny or answer")),
     };
     // Single use: taking the pending entry is what makes a replayed answer a no-op.
     let pending = state.inner.lock().unwrap().pending.remove(&id);

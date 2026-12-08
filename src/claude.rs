@@ -1,4 +1,7 @@
-//! Claude Code adapter (Tier A): HTTP hooks for state + approvals, transcript tail for the chat view.
+//! Claude Code adapter (Tier A): HTTP hooks for state, questions and plans, transcript tail for the chat view.
+//!
+//! Tool permissions stay with Claude Code: its own settings decide, and its prompts are answered in
+//! the terminal. Only AskUserQuestion and ExitPlanMode ride the PermissionRequest hook to the phone.
 //!
 //! Hooks: agents connd starts get them through `claude --settings <conn file>`; `connd install-hooks`
 //! can also write them (only connd's own entries) into ~/.claude/settings.json. Every entry posts to
@@ -7,7 +10,7 @@
 //! a connection failure as a non-blocking error), so Claude keeps working normally.
 
 use crate::config::now_ms;
-use crate::risk;
+use crate::summary::summarize;
 use crate::state::{AgentInfo, AgentStatus, AppState, ApprovalInfo, ApprovalStatus, Decision, Event, Pending};
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -15,16 +18,18 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// Hook timeout for PermissionRequest. Claude's default cap for http hooks is 600 s.
+/// Hook timeout for PermissionRequest (questions and plans). Claude's default cap for http hooks is 600 s.
 const APPROVAL_TIMEOUT_S: u64 = 600;
 const HOOK_PATH: &str = "/hooks/claude";
+/// The only tools whose PermissionRequest comes to the phone: they need an answer, not a permission.
+const REPLY_TOOLS: &str = "AskUserQuestion|ExitPlanMode";
 
 const EVENTS: &[(&str, Option<&str>, u64)] = &[
     ("SessionStart", None, 5),
     ("UserPromptSubmit", None, 5),
     ("PreToolUse", Some("*"), 5),
     ("PostToolUse", Some("*"), 5),
-    ("PermissionRequest", Some("*"), APPROVAL_TIMEOUT_S),
+    ("PermissionRequest", Some(REPLY_TOOLS), APPROVAL_TIMEOUT_S),
     ("Notification", None, 5),
     ("Stop", None, 5),
     // A turn that ended on an API error (e.g. the usage limit): F12.
@@ -147,6 +152,9 @@ async fn ensure_agent(state: &AppState, body: &Value, conn_session: Option<Strin
     let cwd = s(body, "cwd").unwrap_or_default();
     let known = state.inner.lock().unwrap().agents.contains_key(&id);
     let conn_session = conn_session.filter(|sid| state.session(sid).is_some());
+    if conn_session.is_some() {
+        crate::history::note_id("claude", &id);
+    }
     if !known {
         let branch = git_branch(&cwd).await;
         let now = now_ms();
@@ -238,16 +246,31 @@ pub async fn handle_hook(state: AppState, body: Value, conn_session: Option<Stri
             a.detail = "thinking".into();
         }),
         "PreToolUse" => {
-            let summary = risk::summarize(&tool, &input);
+            let summary = summarize(&tool, &input);
             state.update_agent(&agent_id, |a| {
                 a.status = AgentStatus::Working;
                 a.detail = format!("{tool} · {summary}");
             });
         }
-        "PostToolUse" => resolve_pending_elsewhere(&state, &agent_id),
+        "PostToolUse" => {
+            resolve_pending_elsewhere(&state, &agent_id);
+            // A permission prompt answered in the terminal: the tool ran, so the agent moved on.
+            state.update_agent(&agent_id, |a| {
+                if a.status == AgentStatus::Waiting {
+                    a.status = AgentStatus::Working;
+                    a.detail = "continuing".into();
+                }
+            });
+        }
         "Notification" => {
             let kind = s(&body, "notification_type").unwrap_or_default();
-            if kind == "idle_prompt" {
+            if kind == "permission_prompt" {
+                // Claude asks in its own terminal; the phone only shows that it's waiting there.
+                state.update_agent(&agent_id, |a| {
+                    a.status = AgentStatus::Waiting;
+                    a.detail = "asking for permission in the terminal".into();
+                });
+            } else if kind == "idle_prompt" {
                 state.update_agent(&agent_id, |a| {
                     a.status = AgentStatus::Idle;
                     a.detail = "waiting for you".into();
@@ -269,16 +292,15 @@ pub async fn handle_hook(state: AppState, body: Value, conn_session: Option<Stri
                 a.detail = "ended".into();
             });
         }
-        "PermissionRequest" => return permission_request(state, agent_id, tool, input, &body).await,
+        "PermissionRequest" if REPLY_TOOLS.split('|').any(|t| t == tool) => return reply_request(state, agent_id, tool, input).await,
         _ => {}
     }
     json!({})
 }
 
-async fn permission_request(state: AppState, agent_id: String, tool: String, input: Value, body: &Value) -> Value {
+async fn reply_request(state: AppState, agent_id: String, tool: String, input: Value) -> Value {
     // Questions (S18b) and plans (S18) ride the approval channel: a question is answered with
     // updatedInput.answers, a plan is approved (allow) or sent back with feedback (deny + message).
-    let suggestions = body.get("permission_suggestions").cloned().unwrap_or(Value::Null);
     let (cwd, branch) = {
         let inner = state.inner.lock().unwrap();
         inner.agents.get(&agent_id).map(|a| (a.cwd.clone(), a.branch.clone())).unwrap_or_default()
@@ -289,16 +311,14 @@ async fn permission_request(state: AppState, agent_id: String, tool: String, inp
         agent_kind: "claude".into(),
         cwd,
         branch,
-        summary: risk::summarize(&tool, &input),
+        summary: summarize(&tool, &input),
         description: s(&input, "description"),
-        risk: risk::classify(&tool, &input),
         tool_name: tool.clone(),
         tool_input: input,
         status: ApprovalStatus::Pending,
         created_at: now_ms(),
         resolved_at: None,
         resolved_by: None,
-        can_always: suggestions.as_array().is_some_and(|a| !a.is_empty()),
     };
     let (tx, rx) = tokio::sync::oneshot::channel();
     {
@@ -311,8 +331,7 @@ async fn permission_request(state: AppState, agent_id: String, tool: String, inp
         a.status = AgentStatus::Waiting;
         a.detail = match tool.as_str() {
             "AskUserQuestion" => "asked a question".into(),
-            "ExitPlanMode" => "plan ready for review".into(),
-            _ => format!("needs approval · {tool}"),
+            _ => "plan ready for review".into(),
         };
     });
 
@@ -328,12 +347,9 @@ async fn permission_request(state: AppState, agent_id: String, tool: String, inp
         })
     };
     match decision {
-        Ok(Ok(Decision::Allow { always, updated_input })) => {
+        Ok(Ok(Decision::Allow { updated_input })) => {
             restore_working(&state);
             let mut d = json!({ "behavior": "allow" });
-            if always && suggestions.is_array() {
-                d["updatedPermissions"] = suggestions;
-            }
             if let Some(u) = updated_input {
                 d["updatedInput"] = u;
             }
@@ -343,7 +359,7 @@ async fn permission_request(state: AppState, agent_id: String, tool: String, inp
             restore_working(&state);
             json!({ "hookSpecificOutput": { "hookEventName": "PermissionRequest", "decision": {
                 "behavior": "deny",
-                "message": message.unwrap_or_else(|| "Denied from Conn".into()),
+                "message": message.unwrap_or_else(|| "Sent back from Conn".into()),
             } } })
         }
         // Sender dropped: resolved elsewhere already recorded.
@@ -445,7 +461,7 @@ pub fn parse_line(line: &str) -> Vec<ChatEvent> {
                             let input = p.get("input").cloned().unwrap_or(Value::Null);
                             out.push(ChatEvent::ToolUse {
                                 id: s(p, "id").unwrap_or_else(|| format!("{uuid}:{i}")),
-                                summary: clip(&risk::summarize(&name, &input), 200),
+                                summary: clip(&summarize(&name, &input), 200),
                                 name,
                                 ts: ts.clone(),
                             });

@@ -88,9 +88,8 @@ fn approval_title(kind: &str, tool: &str, host: &str) -> String {
     match tool {
         "AskUserQuestion" => format!("Question · {host}"),
         "ExitPlanMode" => format!("Plan ready · {host}"),
-        "TrustFolder" => format!("Trust folder? · {host}"),
         "RateLimit" => format!("{kind} hit its usage limit · {host}"),
-        _ => format!("{kind} wants to run {tool} · {host}"),
+        _ => format!("{kind} needs you · {host}"),
     }
 }
 
@@ -114,7 +113,6 @@ pub fn spawn(state: AppState) {
                     approval_title(&a.agent_kind, &a.tool_name, &host_name),
                     if detail { a.summary.clone() } else { "Open Conn to review it.".into() },
                     json!({ "hostId": host_id, "approvalId": a.id, "kind": a.tool_name }),
-                    a.tool_name != "AskUserQuestion" && a.tool_name != "ExitPlanMode" && a.tool_name != "RateLimit" && a.risk != crate::state::Risk::Destructive,
                 )),
                 Event::Agent { agent: a } => {
                     let prev = last.insert(a.id.clone(), a.status);
@@ -123,26 +121,19 @@ pub fn spawn(state: AppState) {
                             format!("{} is done · {host_name}", a.kind),
                             if detail { a.cwd.clone() } else { "Waiting for you.".into() },
                             json!({ "hostId": host_id, "agentId": a.id }),
-                            false,
                         )
                     })
                 }
                 _ => None,
             };
-            let Some((title, body, data, inline)) = msg else { continue };
+            let Some((title, body, data)) = msg else { continue };
             let to: Vec<PushReg> = regs.into_iter().filter(|r| !connected(&r.device_id)).collect();
             if to.is_empty() {
                 continue;
             }
             let messages: Vec<Value> = to
                 .iter()
-                .map(|r| {
-                    let mut m = json!({ "to": r.token, "title": title, "body": body, "data": data, "sound": "default", "priority": "high", "channelId": "needs-you" });
-                    if inline {
-                        m["categoryId"] = json!("connapproval");
-                    }
-                    m
-                })
+                .map(|r| json!({ "to": r.token, "title": title, "body": body, "data": data, "sound": "default", "priority": "high", "channelId": "needs-you" }))
                 .collect();
             // CONN_PUSH_URL: a self-hosted Expo-compatible endpoint (or a local test sink).
             let url = std::env::var("CONN_PUSH_URL").unwrap_or_else(|_| EXPO_SEND.into());

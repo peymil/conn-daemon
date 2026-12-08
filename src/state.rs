@@ -49,15 +49,6 @@ pub struct AgentInfo {
 
 #[derive(Clone, Copy, Serialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum Risk {
-    ReadOnly,
-    Write,
-    Destructive,
-    Network,
-}
-
-#[derive(Clone, Copy, Serialize, Debug, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
 pub enum ApprovalStatus {
     Pending,
     Approved,
@@ -79,17 +70,15 @@ pub struct ApprovalInfo {
     /// One-line human summary: the command, file path or URL.
     pub summary: String,
     pub description: Option<String>,
-    pub risk: Risk,
     pub status: ApprovalStatus,
     pub created_at: u64,
     pub resolved_at: Option<u64>,
     pub resolved_by: Option<String>,
-    pub can_always: bool,
 }
 
 #[derive(Debug)]
 pub enum Decision {
-    Allow { always: bool, updated_input: Option<Value> },
+    Allow { updated_input: Option<Value> },
     Deny { message: Option<String> },
 }
 
