@@ -55,7 +55,6 @@ pub enum ApprovalStatus {
     Denied,
     /// Answered on the host keyboard (or another client) before the phone did.
     ResolvedElsewhere,
-    Expired,
 }
 
 #[derive(Clone, Serialize, Debug)]
@@ -79,7 +78,7 @@ pub struct ApprovalInfo {
 #[derive(Debug)]
 pub enum Decision {
     Allow { updated_input: Option<Value> },
-    Deny { message: Option<String> },
+    Deny,
 }
 
 #[derive(Clone, Serialize, Debug)]

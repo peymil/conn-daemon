@@ -5,12 +5,11 @@
 //! answering there resolves the phone card as "answered elsewhere".
 
 use crate::claude::ChatEvent;
-use crate::config::now_ms;
-use crate::state::{AgentStatus, ApprovalInfo, ApprovalStatus, AppState, Decision, Event, Pending};
+use crate::state::{AgentStatus, AppState};
 use futures_util::StreamExt;
-use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, LazyLock, Mutex};
+use serde_json::Value;
+use std::collections::HashSet;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 static BRIDGED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
@@ -28,10 +27,7 @@ fn http() -> reqwest::Client {
     reqwest::Client::builder().connect_timeout(Duration::from_secs(3)).build().unwrap_or_default()
 }
 
-/// Our approval id for each OpenCode request id still waiting.
-type Waiting = Arc<Mutex<HashMap<String, String>>>;
-
-pub fn bridge(state: &AppState, agent_id: String, session_alive: impl Fn() -> bool + Send + Sync + 'static, cwd: String, port: u16) {
+pub fn bridge(state: &AppState, agent_id: String, session_alive: impl Fn() -> bool + Send + Sync + 'static, port: u16) {
     let st = state.clone();
     tokio::spawn(async move {
         let base = format!("http://127.0.0.1:{port}");
@@ -55,7 +51,6 @@ pub fn bridge(state: &AppState, agent_id: String, session_alive: impl Fn() -> bo
         }
         BRIDGED.lock().unwrap().insert(agent_id.clone());
         tracing::info!("opencode bridge connected for {agent_id} on :{port}");
-        let waiting: Waiting = Arc::new(Mutex::new(HashMap::new()));
         while session_alive() {
             let Ok(resp) = client.get(format!("{base}/event")).header("accept", "text/event-stream").send().await else {
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -69,7 +64,7 @@ pub fn bridge(state: &AppState, agent_id: String, session_alive: impl Fn() -> bo
                     let block: String = buf.drain(..end + 2).collect();
                     let data: String = block.lines().filter_map(|l| l.strip_prefix("data:")).map(str::trim_start).collect::<Vec<_>>().join("\n");
                     if let Ok(ev) = serde_json::from_str::<Value>(&data) {
-                        on_event(&st, &agent_id, &cwd, &base, &waiting, ev);
+                        on_event(&st, &agent_id, &base, ev);
                     }
                 }
             }
@@ -79,7 +74,7 @@ pub fn bridge(state: &AppState, agent_id: String, session_alive: impl Fn() -> bo
     });
 }
 
-fn on_event(st: &AppState, agent_id: &str, cwd: &str, base: &str, waiting: &Waiting, ev: Value) {
+fn on_event(st: &AppState, agent_id: &str, base: &str, ev: Value) {
     let props = &ev["properties"];
     let sid = props["sessionID"].as_str().unwrap_or("");
     let ty = ev["type"].as_str().unwrap_or("");
@@ -123,27 +118,22 @@ fn on_event(st: &AppState, agent_id: &str, cwd: &str, base: &str, waiting: &Wait
                 });
             }
         }
-        // Permissions stay with OpenCode: its own config decides and its TUI asks. The phone only
-        // shows that the agent is waiting there.
+        // Permissions and questions stay with OpenCode: its own config decides and its TUI asks.
+        // The phone only shows that the agent is waiting there.
         "permission.asked" => st.update_agent(agent_id, |a| {
             a.status = AgentStatus::Waiting;
             a.detail = "asking for permission in the terminal".into();
         }),
-        "permission.replied" => st.update_agent(agent_id, |a| {
+        "question.asked" => st.update_agent(agent_id, |a| {
+            a.status = AgentStatus::Waiting;
+            a.detail = "asking a question in the terminal".into();
+        }),
+        "permission.replied" | "question.replied" | "question.rejected" => st.update_agent(agent_id, |a| {
             if a.status == AgentStatus::Waiting {
                 a.status = AgentStatus::Working;
                 a.detail = "working".into();
             }
         }),
-        "question.asked" => question(st, agent_id, cwd, base, waiting, props.clone()),
-        "question.replied" | "question.rejected" => {
-            if let Some(our) = props["requestID"].as_str().and_then(|r| waiting.lock().unwrap().remove(r)) {
-                // Answered in the TUI (or by us, in which case pending is already gone).
-                if st.inner.lock().unwrap().pending.remove(&our).is_some() {
-                    st.set_approval_status(&our, ApprovalStatus::ResolvedElsewhere, None);
-                }
-            }
-        }
         _ => {}
     }
 }
@@ -175,70 +165,6 @@ fn tool_name(t: &str) -> String {
             c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
         }
     }
-}
-
-fn raise(st: &AppState, approval: ApprovalInfo) -> tokio::sync::oneshot::Receiver<Decision> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    {
-        let mut inner = st.inner.lock().unwrap();
-        inner.approvals.insert(approval.id.clone(), approval.clone());
-        inner.pending.insert(approval.id.clone(), Pending { tx });
-    }
-    st.emit(Event::Approval { approval });
-    rx
-}
-
-fn question(st: &AppState, agent_id: &str, cwd: &str, base: &str, waiting: &Waiting, p: Value) {
-    let Some(req_id) = p["id"].as_str().map(str::to_string) else { return };
-    let qs: Vec<Value> = p["questions"].as_array().cloned().unwrap_or_default();
-    // Same shape as Claude's AskUserQuestion, so the phone's question screen works unchanged.
-    let questions: Vec<Value> = qs
-        .iter()
-        .map(|q| json!({ "question": q["question"], "header": q["header"], "options": q["options"], "multiSelect": q["multiple"].as_bool().unwrap_or(false) }))
-        .collect();
-    let id = uuid::Uuid::new_v4().simple().to_string();
-    let approval = ApprovalInfo {
-        id: id.clone(),
-        agent_id: agent_id.to_string(),
-        agent_kind: "opencode".into(),
-        cwd: cwd.to_string(),
-        branch: None,
-        tool_name: "AskUserQuestion".into(),
-        tool_input: json!({ "questions": questions }),
-        summary: qs.first().and_then(|q| q["question"].as_str()).unwrap_or("Question").to_string(),
-        description: None,
-        status: ApprovalStatus::Pending,
-        created_at: now_ms(),
-        resolved_at: None,
-        resolved_by: None,
-    };
-    waiting.lock().unwrap().insert(req_id.clone(), id);
-    st.update_agent(agent_id, |a| {
-        a.status = AgentStatus::Waiting;
-        a.detail = "asked a question".into();
-    });
-    let rx = raise(st, approval);
-    let base = base.to_string();
-    tokio::spawn(async move {
-        let Ok(d) = rx.await else { return };
-        let client = http();
-        let res = match d {
-            Decision::Allow { updated_input: Some(u), .. } => {
-                let answers: Vec<Vec<String>> = qs
-                    .iter()
-                    .map(|q| {
-                        let a = u["answers"][q["question"].as_str().unwrap_or("")].as_str().unwrap_or("");
-                        a.split(", ").filter(|s| !s.is_empty()).map(str::to_string).collect()
-                    })
-                    .collect();
-                client.post(format!("{base}/question/{req_id}/reply")).json(&json!({ "answers": answers })).send().await
-            }
-            _ => client.post(format!("{base}/question/{req_id}/reject")).send().await,
-        };
-        if let Err(e) = res {
-            tracing::warn!("opencode question reply failed: {e}");
-        }
-    });
 }
 
 /* ---------------- chat view ---------------- */
@@ -308,6 +234,7 @@ pub async fn fetch_messages(base: &str, sid: &str) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     #[test]
     fn messages_once_and_final() {
         let msgs = json!([

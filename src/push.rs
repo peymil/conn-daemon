@@ -86,8 +86,6 @@ async fn status(State(state): State<AppState>, Extension(me): Extension<Device>)
 
 fn approval_title(kind: &str, tool: &str, host: &str) -> String {
     match tool {
-        "AskUserQuestion" => format!("Question · {host}"),
-        "ExitPlanMode" => format!("Plan ready · {host}"),
         "RateLimit" => format!("{kind} hit its usage limit · {host}"),
         _ => format!("{kind} needs you · {host}"),
     }
@@ -112,17 +110,19 @@ pub fn spawn(state: AppState) {
                 Event::Approval { approval: a } if a.status == ApprovalStatus::Pending => Some((
                     approval_title(&a.agent_kind, &a.tool_name, &host_name),
                     if detail { a.summary.clone() } else { "Open Conn to review it.".into() },
-                    json!({ "hostId": host_id, "approvalId": a.id, "kind": a.tool_name }),
+                    json!({ "hostId": host_id, "approvalId": a.id, "agentId": a.agent_id, "kind": a.tool_name }),
                 )),
                 Event::Agent { agent: a } => {
                     let prev = last.insert(a.id.clone(), a.status);
-                    (prev == Some(AgentStatus::Working) && a.status == AgentStatus::Idle).then(|| {
-                        (
-                            format!("{} is done · {host_name}", a.kind),
-                            if detail { a.cwd.clone() } else { "Waiting for you.".into() },
-                            json!({ "hostId": host_id, "agentId": a.id }),
-                        )
-                    })
+                    let data = json!({ "hostId": host_id, "agentId": a.id });
+                    if prev == Some(AgentStatus::Working) && a.status == AgentStatus::Idle {
+                        Some((format!("{} is done · {host_name}", a.kind), if detail { a.cwd.clone() } else { "Waiting for you.".into() }, data))
+                    } else if prev.is_some_and(|p| p != AgentStatus::Waiting) && a.status == AgentStatus::Waiting {
+                        // A question, plan or permission prompt in its terminal.
+                        Some((format!("{} needs you · {host_name}", a.kind), if detail { a.detail.clone() } else { "Open its terminal to answer.".into() }, data))
+                    } else {
+                        None
+                    }
                 }
                 _ => None,
             };

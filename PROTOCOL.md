@@ -146,27 +146,28 @@ rust-analyzer, typescript-language-server (or the project's own `tsc --lsp` on T
 pyright/pylsp, gopls, clangd. Servers that pull diagnostics (`textDocument/diagnostic`) are asked
 directly; others are waited on for `publishDiagnostics`.
 
-## Approvals (questions, plans, limits)
+## Approvals (usage limits only)
 
-Tool permissions are not Conn's: each agent's own settings decide, and its prompts are answered in
-its terminal. connd only marks the agent `waiting` ("asking for permission in the terminal") from
-Claude's `permission_prompt` notification or OpenCode's `permission.asked`.
+The phone works through the terminal. Tool permissions, questions and plans are not Conn's: each
+agent asks in its own terminal and is answered there. connd only marks the agent `waiting` with a
+detail that says so: "asking for permission in the terminal" (Claude's `permission_prompt`
+notification, OpenCode's `permission.asked`), "asking a question in the terminal" (Claude's
+`PreToolUse` for `AskUserQuestion`, OpenCode's `question.asked`) or "plan ready in the terminal"
+(`PreToolUse` for `ExitPlanMode`).
 
-What does reach the phone arrives as `approval` events, answered with `POST /v1/approvals/{id}/answer`:
+The one item that reaches the phone as an `approval` event, answered with `POST /v1/approvals/{id}/answer`:
 
 | `tool_name` | Source | Answer |
 |---|---|---|
-| `AskUserQuestion` | Claude Code, OpenCode `question.asked` | `answer` with `{answers:{question: "label, label"}}` |
-| `ExitPlanMode` | Claude Code | `allow`, or `deny` with a message |
 | `RateLimit` | `Stop`/`StopFailure` hook + transcript `apiError: usage_limit_reached` | `answer` with `{choice: "opencode"|"codex"|"remind"|"wait"}`; an agent choice starts a session there with a handoff prompt |
 
 ## Agents
 
 - **Claude Code**: per-session `--settings` hooks (never `~/.claude/settings.json` unless the user runs
-  `connd install-hooks`), transcript tail for chat. `PermissionRequest` is hooked only for
-  `AskUserQuestion|ExitPlanMode`.
+  `connd install-hooks`) for status, plus the transcript for history and summaries. No
+  `PermissionRequest` hook: nothing waits on the phone.
 - **OpenCode**: started as `opencode --port N`; connd follows the TUI's `/event` stream for status
-  and questions (permission prompts stay in the TUI), and reads `/session/{id}/message` for chat
+  (permission prompts and questions stay in the TUI), and reads `/session/{id}/message` for history
   (`transcript_path = opencode://127.0.0.1:N/<session>`).
 - **Codex**: terminal only, status from PTY activity. Not verified here (Codex wasn't installed).
 

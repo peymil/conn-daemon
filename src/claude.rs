@@ -1,7 +1,8 @@
-//! Claude Code adapter (Tier A): HTTP hooks for state, questions and plans, transcript tail for the chat view.
+//! Claude Code adapter (Tier A): HTTP hooks for agent state, transcript parsing for history.
 //!
-//! Tool permissions stay with Claude Code: its own settings decide, and its prompts are answered in
-//! the terminal. Only AskUserQuestion and ExitPlanMode ride the PermissionRequest hook to the phone.
+//! The phone works through the terminal only. Tool permissions, questions (AskUserQuestion) and
+//! plans (ExitPlanMode) are all answered in Claude Code's own terminal; the hooks only tell the
+//! phone that the agent is waiting there.
 //!
 //! Hooks: agents connd starts get them through `claude --settings <conn file>`; `connd install-hooks`
 //! can also write them (only connd's own entries) into ~/.claude/settings.json. Every entry posts to
@@ -11,25 +12,19 @@
 
 use crate::config::now_ms;
 use crate::summary::summarize;
-use crate::state::{AgentInfo, AgentStatus, AppState, ApprovalInfo, ApprovalStatus, Decision, Event, Pending};
+use crate::state::{AgentInfo, AgentStatus, AppState, ApprovalStatus, Event};
 use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::time::Duration;
 
-/// Hook timeout for PermissionRequest (questions and plans). Claude's default cap for http hooks is 600 s.
-const APPROVAL_TIMEOUT_S: u64 = 600;
 const HOOK_PATH: &str = "/hooks/claude";
-/// The only tools whose PermissionRequest comes to the phone: they need an answer, not a permission.
-const REPLY_TOOLS: &str = "AskUserQuestion|ExitPlanMode";
 
 const EVENTS: &[(&str, Option<&str>, u64)] = &[
     ("SessionStart", None, 5),
     ("UserPromptSubmit", None, 5),
     ("PreToolUse", Some("*"), 5),
     ("PostToolUse", Some("*"), 5),
-    ("PermissionRequest", Some(REPLY_TOOLS), APPROVAL_TIMEOUT_S),
     ("Notification", None, 5),
     ("Stop", None, 5),
     // A turn that ended on an API error (e.g. the usage limit): F12.
@@ -210,26 +205,6 @@ fn resolve_pending_elsewhere(state: &AppState, agent_id: &str) {
     }
 }
 
-/// Marks the approval resolved elsewhere if the hook request goes away before we answered
-/// (Claude cancels the hook when the user answers in the terminal).
-struct PendingGuard {
-    state: AppState,
-    id: String,
-    armed: bool,
-}
-
-impl Drop for PendingGuard {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let removed = self.state.inner.lock().unwrap().pending.remove(&self.id).is_some();
-        if removed {
-            self.state.set_approval_status(&self.id, ApprovalStatus::ResolvedElsewhere, Some("host terminal".into()));
-        }
-    }
-}
-
 pub async fn handle_hook(state: AppState, body: Value, conn_session: Option<String>) -> Value {
     let event = s(&body, "hook_event_name").unwrap_or_default();
     let Some(agent_id) = ensure_agent(&state, &body, conn_session).await else { return json!({}) };
@@ -247,9 +222,20 @@ pub async fn handle_hook(state: AppState, body: Value, conn_session: Option<Stri
         }),
         "PreToolUse" => {
             let summary = summarize(&tool, &input);
-            state.update_agent(&agent_id, |a| {
-                a.status = AgentStatus::Working;
-                a.detail = format!("{tool} · {summary}");
+            state.update_agent(&agent_id, |a| match tool.as_str() {
+                // Claude shows these in its terminal and waits there for the answer.
+                "AskUserQuestion" => {
+                    a.status = AgentStatus::Waiting;
+                    a.detail = "asking a question in the terminal".into();
+                }
+                "ExitPlanMode" => {
+                    a.status = AgentStatus::Waiting;
+                    a.detail = "plan ready in the terminal".into();
+                }
+                _ => {
+                    a.status = AgentStatus::Working;
+                    a.detail = format!("{tool} · {summary}");
+                }
             });
         }
         "PostToolUse" => {
@@ -266,9 +252,12 @@ pub async fn handle_hook(state: AppState, body: Value, conn_session: Option<Stri
             let kind = s(&body, "notification_type").unwrap_or_default();
             if kind == "permission_prompt" {
                 // Claude asks in its own terminal; the phone only shows that it's waiting there.
+                // A question or plan also raises this notification: keep the more specific detail.
                 state.update_agent(&agent_id, |a| {
-                    a.status = AgentStatus::Waiting;
-                    a.detail = "asking for permission in the terminal".into();
+                    if a.status != AgentStatus::Waiting {
+                        a.status = AgentStatus::Waiting;
+                        a.detail = "asking for permission in the terminal".into();
+                    }
                 });
             } else if kind == "idle_prompt" {
                 state.update_agent(&agent_id, |a| {
@@ -292,85 +281,9 @@ pub async fn handle_hook(state: AppState, body: Value, conn_session: Option<Stri
                 a.detail = "ended".into();
             });
         }
-        "PermissionRequest" if REPLY_TOOLS.split('|').any(|t| t == tool) => return reply_request(state, agent_id, tool, input).await,
         _ => {}
     }
     json!({})
-}
-
-async fn reply_request(state: AppState, agent_id: String, tool: String, input: Value) -> Value {
-    // Questions (S18b) and plans (S18) ride the approval channel: a question is answered with
-    // updatedInput.answers, a plan is approved (allow) or sent back with feedback (deny + message).
-    let (cwd, branch) = {
-        let inner = state.inner.lock().unwrap();
-        inner.agents.get(&agent_id).map(|a| (a.cwd.clone(), a.branch.clone())).unwrap_or_default()
-    };
-    let approval = ApprovalInfo {
-        id: uuid::Uuid::new_v4().simple().to_string(),
-        agent_id: agent_id.clone(),
-        agent_kind: "claude".into(),
-        cwd,
-        branch,
-        summary: summarize(&tool, &input),
-        description: s(&input, "description"),
-        tool_name: tool.clone(),
-        tool_input: input,
-        status: ApprovalStatus::Pending,
-        created_at: now_ms(),
-        resolved_at: None,
-        resolved_by: None,
-    };
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    {
-        let mut inner = state.inner.lock().unwrap();
-        inner.approvals.insert(approval.id.clone(), approval.clone());
-        inner.pending.insert(approval.id.clone(), Pending { tx });
-    }
-    state.emit(Event::Approval { approval: approval.clone() });
-    state.update_agent(&agent_id, |a| {
-        a.status = AgentStatus::Waiting;
-        a.detail = match tool.as_str() {
-            "AskUserQuestion" => "asked a question".into(),
-            _ => "plan ready for review".into(),
-        };
-    });
-
-    let mut guard = PendingGuard { state: state.clone(), id: approval.id.clone(), armed: true };
-    let decision = tokio::time::timeout(Duration::from_secs(APPROVAL_TIMEOUT_S - 10), rx).await;
-    guard.armed = false; // we're answering ourselves from here on
-    drop(guard);
-
-    let restore_working = |state: &AppState| {
-        state.update_agent(&agent_id, |a| {
-            a.status = AgentStatus::Working;
-            a.detail = "continuing".into();
-        })
-    };
-    match decision {
-        Ok(Ok(Decision::Allow { updated_input })) => {
-            restore_working(&state);
-            let mut d = json!({ "behavior": "allow" });
-            if let Some(u) = updated_input {
-                d["updatedInput"] = u;
-            }
-            json!({ "hookSpecificOutput": { "hookEventName": "PermissionRequest", "decision": d } })
-        }
-        Ok(Ok(Decision::Deny { message })) => {
-            restore_working(&state);
-            json!({ "hookSpecificOutput": { "hookEventName": "PermissionRequest", "decision": {
-                "behavior": "deny",
-                "message": message.unwrap_or_else(|| "Sent back from Conn".into()),
-            } } })
-        }
-        // Sender dropped: resolved elsewhere already recorded.
-        Ok(Err(_)) => json!({}),
-        Err(_) => {
-            state.inner.lock().unwrap().pending.remove(&approval.id);
-            state.set_approval_status(&approval.id, ApprovalStatus::Expired, None);
-            // No decision: Claude falls back to its own terminal prompt.
-            json!({})
-        }
-    }
 }
 
 /* ---------------- transcript → chat events ---------------- */

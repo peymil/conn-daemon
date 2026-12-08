@@ -535,7 +535,7 @@ pub(crate) async fn spawn_session(state: &AppState, req: CreateSession) -> ApiRe
     }
     if let Some(port) = oc_port {
         let alive = session.clone();
-        crate::opencode::bridge(state, format!("opencode-{id}"), move || alive.info().exited.is_none(), cwd.clone(), port);
+        crate::opencode::bridge(state, format!("opencode-{id}"), move || alive.info().exited.is_none(), port);
     }
     let info = session.info();
     state.emit(Event::Session { session: info.clone() });
@@ -759,8 +759,7 @@ async fn transcript_ws(State(state): State<AppState>, Path(id): Path<String>, ws
 struct AnswerReq {
     /// "allow" | "deny" | "answer"
     decision: String,
-    message: Option<String>,
-    /// For AskUserQuestion: question text → chosen label(s), comma-separated for multi-select.
+    /// For a usage limit: `{ "choice": "wait" | "remind" | "<agent>" }`.
     answers: Option<Value>,
 }
 
@@ -778,7 +777,7 @@ async fn answer_approval(State(state): State<AppState>, Extension(me): Extension
             input["answers"] = answers;
             (Decision::Allow { updated_input: Some(input) }, ApprovalStatus::Approved)
         }
-        "deny" => (Decision::Deny { message: req.message.clone() }, ApprovalStatus::Denied),
+        "deny" => (Decision::Deny, ApprovalStatus::Denied),
         _ => return Err(err(StatusCode::BAD_REQUEST, "decision must be allow, deny or answer")),
     };
     // Single use: taking the pending entry is what makes a replayed answer a no-op.
